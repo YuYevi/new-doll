@@ -19,7 +19,7 @@
 #include <esp_adc/adc_cali_scheme.h>
 #include <esp_timer.h>
 
-#define TAG "gezipai"
+#define TAG "AiDualEyedDoll"
 #define BATTERY_ADC_CHANNEL ADC_CHANNEL_2
 #define BATTERY_ADC_ATTEN ADC_ATTEN_DB_12
 #define BATTERY_READ_INTERVAL_MS (10 * 1000) // 10 秒
@@ -29,7 +29,7 @@
 LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_awesome_20_4);
 
-class GezipaiBoard : public WifiBoard
+class AiDualEyedDollBoard : public WifiBoard
 {
 private:
     i2c_master_bus_handle_t display_i2c_bus_;
@@ -53,7 +53,7 @@ private:
         timer_count_++;
         if (timer_count_ >= 10)
         {
-            GezipaiBoard *board = static_cast<GezipaiBoard *>(arg);
+            AiDualEyedDollBoard *board = static_cast<AiDualEyedDollBoard *>(arg);
             board->UpdateBatteryStatus();
             timer_count_ = 0;
         }
@@ -323,12 +323,12 @@ private:
     }
 
 public:
-    GezipaiBoard() : boot_button_(BOOT_BUTTON_GPIO),
+    AiDualEyedDollBoard() : boot_button_(BOOT_BUTTON_GPIO),
                      volume_up_button_(VOLUME_UP_BUTTON_GPIO),
                      volume_down_button_(VOLUME_DOWN_BUTTON_GPIO),
                      last_battery_voltage_(0), last_battery_percentage_(-1)
     {
-        ESP_LOGI(TAG, "Initializing Gezipai Board");
+        ESP_LOGI(TAG, "Initializing AiDualEyedDoll Board");
         // init gpio led
         gpio_config_t led_config = {
             .pin_bit_mask = 1ULL << BUILTIN_LED_GPIO,
@@ -355,7 +355,7 @@ public:
         GetBacklight()->RestoreBrightness();
     }
 
-    ~GezipaiBoard()
+    ~AiDualEyedDollBoard()
     {
         // 停止定时器
         esp_timer_stop(battery_timer_);
@@ -445,4 +445,4 @@ public:
     }
 };
 
-DECLARE_BOARD(GezipaiBoard);
+DECLARE_BOARD(AiDualEyedDollBoard);
