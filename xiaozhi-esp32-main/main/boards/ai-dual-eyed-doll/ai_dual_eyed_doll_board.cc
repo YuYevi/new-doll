@@ -1,4 +1,4 @@
-#include "wifi_board.h"
+#include "dual_network_board.h"
 #include "codecs/es8311_audio_codec.h"
 #include "codecs/box_audio_codec.h"
 #include "display/lcd_display.h"
@@ -17,6 +17,7 @@
 #include <esp_adc/adc_oneshot.h>
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_cali_scheme.h>
+#include <esp_io_expander_tca9554.h>
 #include <esp_timer.h>
 
 #define TAG "AiDualEyedDoll"
@@ -29,10 +30,10 @@
 LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_awesome_20_4);
 
-class AiDualEyedDollBoard : public WifiBoard
-{
+class AiDualEyedDollBoard : public DualNetworkBoard {
 private:
-    i2c_master_bus_handle_t display_i2c_bus_;
+    i2c_master_bus_handle_t i2c_bus_;
+    esp_io_expander_handle_t io_expander_ = nullptr;
     Button boot_button_;
     Button volume_up_button_;
     Button volume_down_button_;
@@ -96,6 +97,37 @@ private:
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &codec_i2c_bus_));
     }
 
+    void InitializeI2c() {
+        i2c_master_bus_config_t i2c_bus_cfg = {
+            .i2c_port = I2C_NUM_1,
+            .sda_io_num = I2C_SDA_IO,
+            .scl_io_num = I2C_SCL_IO,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            .intr_priority = 0,
+            .trans_queue_depth = 0,
+            .flags =
+                {
+                    .enable_internal_pullup = 1,
+                },
+        };
+        ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
+    }
+
+    void InitializeTca9554() {
+        ESP_ERROR_CHECK(esp_io_expander_new_i2c_tca9554(i2c_bus_, I2C_ADDRESS, &io_expander_));
+
+        // 仅 P6、P7 配置为输出，其余扩展器引脚保持输入。
+        ESP_ERROR_CHECK(esp_io_expander_set_dir(
+            io_expander_, IO_EXPANDER_PIN_NUM_6 | IO_EXPANDER_PIN_NUM_7, IO_EXPANDER_OUTPUT));
+        // P7：Power_EN1，低电平开启屏幕电源。
+        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_PIN_NUM_7, 0));
+        // P6：Power_EN3，仅在 4G 模式开启模组升压电源。
+        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_PIN_NUM_6,
+                                                  GetNetworkType() == NetworkType::ML307));
+        vTaskDelay(pdMS_TO_TICKS(100));  // 等待外设电源稳定，再初始化屏幕和启动网络。
+    }
+
     void InitializeSpi()
     {
         spi_bus_config_t buscfg = {};
@@ -108,18 +140,18 @@ private:
         ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
-    void InitializeButtons()
-    {
-        boot_button_.OnClick([this]()
-                             {
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
-            } });
-        boot_button_.OnPressDown([this]()
-                                 { Application::GetInstance().StartListening(); });
-        boot_button_.OnPressUp([this]()
-                               { Application::GetInstance().StopListening(); });
+            if (GetNetworkType() == NetworkType::WIFI &&
+                app.GetDeviceState() == kDeviceStateStarting) {
+                auto& wifi_board = static_cast<WifiBoard&>(GetCurrentBoard());
+                wifi_board.EnterWifiConfigMode();
+            }
+        });
+        boot_button_.OnLongPress([this]() { SwitchNetworkType(); });
+        boot_button_.OnPressDown([this]() { Application::GetInstance().StartListening(); });
+        boot_button_.OnPressUp([this]() { Application::GetInstance().StopListening(); });
         volume_up_button_.OnClick([this]()
                                   {
             auto codec = GetAudioCodec();
@@ -323,11 +355,13 @@ private:
     }
 
 public:
-    AiDualEyedDollBoard() : boot_button_(BOOT_BUTTON_GPIO),
-                     volume_up_button_(VOLUME_UP_BUTTON_GPIO),
-                     volume_down_button_(VOLUME_DOWN_BUTTON_GPIO),
-                     last_battery_voltage_(0), last_battery_percentage_(-1)
-    {
+    AiDualEyedDollBoard()
+        : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE),
+          boot_button_(BOOT_BUTTON_GPIO, true, 2000),
+          volume_up_button_(VOLUME_UP_BUTTON_GPIO),
+          volume_down_button_(VOLUME_DOWN_BUTTON_GPIO),
+          last_battery_voltage_(0),
+          last_battery_percentage_(-1) {
         ESP_LOGI(TAG, "Initializing AiDualEyedDoll Board");
         // init gpio led
         gpio_config_t led_config = {
@@ -340,9 +374,11 @@ public:
         ESP_ERROR_CHECK(gpio_config(&led_config));
 
         InitializeCodecI2c();
+        InitializeI2c();
+        InitializeTca9554();
         InitializeSpi();
-        InitializeButtons();
         InitializeSt7789Display();
+        InitializeButtons();
         InitializeTools();
         InitializeBatteryAdc();
 
