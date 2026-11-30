@@ -7,8 +7,12 @@
 #include "button.h"
 #include "config.h"
 #include "mcp_server.h"
-#include "led/single_led.h"
+#include "led/gpio_led.h"
 #include "assets/lang_config.h"
+#include "common/lsm6ds3tr_c.h"
+
+#include <atomic>
+#include <memory>
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
@@ -23,9 +27,7 @@
 #include <soc/spi_periph.h>
 
 #define TAG "AiDualEyedDoll"
-#define BATTERY_ADC_CHANNEL ADC_CHANNEL_2
-#define BATTERY_ADC_ATTEN ADC_ATTEN_DB_12
-#define BATTERY_READ_INTERVAL_MS (10 * 1000) // 10 秒
+#define BATTERY_READ_INTERVAL_MS (10 * 1000)  // 10 秒
 
 #define AUDIO_INPUT_REFERENCE true
 
@@ -65,48 +67,31 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     esp_io_expander_handle_t io_expander_ = nullptr;
     Button boot_button_;
-    Button volume_up_button_;
-    Button volume_down_button_;
     LcdDisplay *display_;
     i2c_master_bus_handle_t codec_i2c_bus_;
     adc_oneshot_unit_handle_t adc1_handle_;
     adc_cali_handle_t adc1_cali_handle_;
     bool adc_calibrated_;
-    esp_timer_handle_t battery_timer_;
-    int last_battery_voltage_;
-    int last_battery_percentage_;
-    bool led_on_ = false;
+    std::atomic<int> last_battery_voltage_{0};
+    std::atomic<int> last_battery_percentage_{-1};
+    std::unique_ptr<Lsm6ds3trC> imu_;
+    esp_timer_handle_t battery_timer_ = nullptr;
+    esp_timer_handle_t touch_timer_ = nullptr;
+    int64_t touch_ready_after_ = 0;
+    int64_t touch_last_us_[2] = {};
+    int touch_level_[2] = {};
 
-    // 电池定时器回调函数
-    static void BatteryTimerCallback(void *arg)
-    {
-        static uint8_t timer_count_;
-        timer_count_++;
-        if (timer_count_ >= 10)
-        {
-            AiDualEyedDollBoard *board = static_cast<AiDualEyedDollBoard *>(arg);
-            board->UpdateBatteryStatus();
-            timer_count_ = 0;
-        }
-
-        gpio_set_level(BUILTIN_LED_GPIO, timer_count_ % 2);
+    static void BatteryTimerCallback(void* arg) {
+        static_cast<AiDualEyedDollBoard*>(arg)->UpdateBatteryStatus();
     }
 
     // 更新电池状态
-    void UpdateBatteryStatus()
-    {
-        last_battery_voltage_ = ReadBatteryVoltage();
-        last_battery_percentage_ = CalculateBatteryPercentage(last_battery_voltage_);
-
-        if (adc_calibrated_)
-        {
-            // ESP_LOGI(TAG, "电池状态更新 - 电压: %d mV, 电量: %d%%",
-            //          last_battery_voltage_, last_battery_percentage_);
-        }
-        else
-        {
-            ESP_LOGI(TAG, "电池ADC未校准，无法准确读取电压");
-        }
+    void UpdateBatteryStatus() {
+        const int voltage = ReadBatteryVoltage();
+        if (voltage <= 0)
+            return;
+        last_battery_voltage_ = voltage;
+        last_battery_percentage_ = CalculateBatteryPercentage(voltage);
     }
 
     void InitializeCodecI2c()
@@ -151,13 +136,14 @@ private:
     void InitializeTca9554() {
         ESP_ERROR_CHECK(esp_io_expander_new_i2c_tca9554(i2c_bus_, I2C_ADDRESS, &io_expander_));
 
-        // 仅 P6、P7 配置为输出，其余扩展器引脚保持输入。
+        // P0～P5 为输入，P6、P7 控制外设电源。
+        ESP_ERROR_CHECK(esp_io_expander_set_dir(io_expander_, 0x3F, IO_EXPANDER_INPUT));
         ESP_ERROR_CHECK(esp_io_expander_set_dir(
-            io_expander_, IO_EXPANDER_PIN_NUM_6 | IO_EXPANDER_PIN_NUM_7, IO_EXPANDER_OUTPUT));
+            io_expander_, IO_EXPANDER_4G_ENABLE | IO_EXPANDER_LCD_ENABLE, IO_EXPANDER_OUTPUT));
         // P7：Power_EN1，低电平开启屏幕电源。
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_PIN_NUM_7, 0));
+        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_LCD_ENABLE, 0));
         // P6：Power_EN3，仅在 4G 模式开启模组升压电源。
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_PIN_NUM_6,
+        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_4G_ENABLE,
                                                   GetNetworkType() == NetworkType::ML307));
         vTaskDelay(pdMS_TO_TICKS(100));  // 等待外设电源稳定，再初始化屏幕和启动网络。
     }
@@ -186,35 +172,6 @@ private:
         boot_button_.OnLongPress([this]() { SwitchNetworkType(); });
         boot_button_.OnPressDown([this]() { Application::GetInstance().StartListening(); });
         boot_button_.OnPressUp([this]() { Application::GetInstance().StopListening(); });
-        volume_up_button_.OnClick([this]()
-                                  {
-            auto codec = GetAudioCodec();
-            auto volume = codec->output_volume() + 10;
-            if (volume > 100) {
-                volume = 100;
-            }
-            codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume)); });
-
-        volume_up_button_.OnLongPress([this]()
-                                      {
-            GetAudioCodec()->SetOutputVolume(100);
-            GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME); });
-
-        volume_down_button_.OnClick([this]()
-                                    {
-            auto codec = GetAudioCodec();
-            auto volume = codec->output_volume() - 10;
-            if (volume < 0) {
-                volume = 0;
-            }
-            codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume)); });
-
-        volume_down_button_.OnLongPress([this]()
-                                        {
-            GetAudioCodec()->SetOutputVolume(0);
-            GetDisplay()->ShowNotification(Lang::Strings::MUTED); });
     }
 
     void InitializeSt7789Display()
@@ -268,8 +225,43 @@ private:
                                      DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, 0, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
-    void InitializeTools()
-    {
+    void PollTouches() {
+        const int64_t now = esp_timer_get_time();
+        const gpio_num_t pins[] = {TOUCH_1_GPIO, TOUCH_2_GPIO};
+        for (int i = 0; i < 2; ++i) {
+            const int level = gpio_get_level(pins[i]);
+            if (level == touch_level_[i])
+                continue;
+            touch_level_[i] = level;
+            // 翻转输出的两个方向均表示一次触摸，上电校准和短间隔抖动不触发。
+            if (now < touch_ready_after_ || now - touch_last_us_[i] < TOUCH_INTERVAL_MS * 1000LL)
+                continue;
+            touch_last_us_[i] = now;
+            ESP_LOGI(TAG, "触摸 %d 触发，电平: %d", i + 1, level);
+        }
+    }
+
+    void InitializeInputs() {
+        gpio_config_t config = {};
+        config.pin_bit_mask = (1ULL << TOUCH_1_GPIO) | (1ULL << TOUCH_2_GPIO) |
+                              (1ULL << USB_DETECT_GPIO) | (1ULL << IO_EXPANDER_INT_GPIO) |
+                              (1ULL << IMU_INT1_GPIO);
+        config.mode = GPIO_MODE_INPUT;
+        ESP_ERROR_CHECK(gpio_config(&config));
+        // TCA9554 INT 为开漏输出，触摸和 USB 检测不启用内部上下拉。
+        ESP_ERROR_CHECK(gpio_pullup_en(IO_EXPANDER_INT_GPIO));
+        touch_level_[0] = gpio_get_level(TOUCH_1_GPIO);
+        touch_level_[1] = gpio_get_level(TOUCH_2_GPIO);
+        touch_ready_after_ = esp_timer_get_time() + TOUCH_SETTLE_MS * 1000LL;
+
+        esp_timer_create_args_t timer_args = {};
+        timer_args.callback = [](void* arg) {
+            static_cast<AiDualEyedDollBoard*>(arg)->PollTouches();
+        };
+        timer_args.arg = this;
+        timer_args.name = "touch";
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &touch_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(touch_timer_, TOUCH_POLL_MS * 1000LL));
     }
 
     void InitializeBatteryAdc()
@@ -353,7 +345,7 @@ private:
         };
 
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &battery_timer_));
-        ESP_ERROR_CHECK(esp_timer_start_periodic(battery_timer_, 1000 * 1000)); // 微秒为单位
+        ESP_ERROR_CHECK(esp_timer_start_periodic(battery_timer_, BATTERY_READ_INTERVAL_MS * 1000LL));
     }
 
     // 读取电池电压(mV)
@@ -364,7 +356,7 @@ private:
         int voltage = 0;
         for (int i = 0; i < 10; i++)
         {
-            ESP_ERROR_CHECK(adc_oneshot_read(adc1_handle_, BATTERY_ADC_CHANNEL, &adc_raw));
+            if (adc_oneshot_read(adc1_handle_, BATTERY_ADC_CHANNEL, &adc_raw) != ESP_OK) return 0;
             sum += adc_raw;
         }
         adc_raw = sum / 10;
@@ -373,11 +365,11 @@ private:
 
         if (adc_calibrated_)
         {
-            ESP_ERROR_CHECK(adc_cali_raw_to_voltage(adc1_cali_handle_, adc_raw, &voltage));
+            if (adc_cali_raw_to_voltage(adc1_cali_handle_, adc_raw, &voltage) != ESP_OK) return 0;
         }
 
-        // 分压电阻1:2，所以乘以2
-        return voltage * 3;
+        // R11=200kΩ、R9=100kΩ，采样电压为电池电压的 1/3。
+        return voltage * BATTERY_VOLTAGE_DIVIDER;
     }
 
     // 计算电池电量百分比
@@ -409,51 +401,38 @@ private:
 public:
     AiDualEyedDollBoard()
         : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE),
-          boot_button_(BOOT_BUTTON_GPIO, true, 2000),
-          volume_up_button_(VOLUME_UP_BUTTON_GPIO),
-          volume_down_button_(VOLUME_DOWN_BUTTON_GPIO),
-          last_battery_voltage_(0),
-          last_battery_percentage_(-1) {
+          boot_button_(BOOT_BUTTON_GPIO, true, 2000) {
         ESP_LOGI(TAG, "Initializing AiDualEyedDoll Board");
-        // init gpio led
-        gpio_config_t led_config = {
-            .pin_bit_mask = 1ULL << BUILTIN_LED_GPIO,
-            .mode = GPIO_MODE_OUTPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type = GPIO_INTR_DISABLE,
-        };
-        ESP_ERROR_CHECK(gpio_config(&led_config));
-
         InitializeCodecI2c();
         InitializeI2c();
         InitializeTca9554();
         InitializeSpi();
         InitializeSt7789Display();
+        InitializeInputs();
         InitializeButtons();
-        InitializeTools();
         InitializeBatteryAdc();
 
         // 初始读取一次电量
         UpdateBatteryStatus();
 
-        // 启动定时器定
         InitializeTimer();
+        imu_ = std::make_unique<Lsm6ds3trC>(i2c_bus_, [](void*) { return true; }, nullptr);
+        imu_->Start();
 
         GetBacklight()->RestoreBrightness();
     }
 
-    ~AiDualEyedDollBoard()
-    {
-        // 停止定时器
+    ~AiDualEyedDollBoard() {
+        esp_timer_stop(touch_timer_);
+        esp_timer_delete(touch_timer_);
         esp_timer_stop(battery_timer_);
         esp_timer_delete(battery_timer_);
+        imu_.reset();
 
         // 释放ADC资源
         ESP_ERROR_CHECK(adc_oneshot_del_unit(adc1_handle_));
 
-        if (adc_calibrated_)
-        {
+        if (adc_calibrated_) {
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
             ESP_ERROR_CHECK(adc_cali_delete_scheme_curve_fitting(adc1_cali_handle_));
 #elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
@@ -462,9 +441,9 @@ public:
         }
     }
 
-    virtual Led *GetLed() override
-    {
-        static NoLed led;
+    virtual Led* GetLed() override {
+        // 背光使用 timer0/channel0，运行灯使用独立的 timer1/channel1。
+        static GpioLed led(BUILTIN_LED_GPIO, 0, LEDC_TIMER_1, LEDC_CHANNEL_1);
         return &led;
     }
 
@@ -507,29 +486,25 @@ public:
     }
 
     // 获取最后一次计算的电池电量百分比
-    virtual bool GetBatteryLevel(int &level, bool &charging, bool &discharging)
-    {
-        level = last_battery_percentage_;
-
-        uint8_t chargeLevel = gpio_get_level(CHARGING_GPIO);
-        uint8_t doneLevel = gpio_get_level(DONE_GPIO);
-        if (chargeLevel == 0 && doneLevel == 0)
-        {
-            charging = false;
-            discharging = true;
+    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+        const bool usb_powered = gpio_get_level(USB_DETECT_GPIO) != 0;
+        level = last_battery_percentage_.load();
+        // 未插 USB 时状态输出没有上拉电源，不能用其低电平判断充电或充满。
+        // P3 为充电状态，P2 为充满状态，均为低电平有效。
+        charging = false;
+        discharging = !usb_powered;
+        if (usb_powered) {
+            uint32_t inputs = 0;
+            if (esp_io_expander_get_level(io_expander_,
+                                          IO_EXPANDER_CHARGING | IO_EXPANDER_CHARGE_DONE,
+                                          &inputs) != ESP_OK) {
+                return false;
+            }
+            charging = (inputs & IO_EXPANDER_CHARGING) == 0;
+            if (!charging && (inputs & IO_EXPANDER_CHARGE_DONE) == 0)
+                level = 100;
         }
-        else if (chargeLevel == 0 && doneLevel == 1)
-        {
-            charging = true;
-            discharging = false;
-        }
-        else if (chargeLevel == 1 && doneLevel == 0)
-        {
-            charging = false;
-            discharging = true;
-        }
-
-        return true;
+        return level >= 0;
     }
 };
 
