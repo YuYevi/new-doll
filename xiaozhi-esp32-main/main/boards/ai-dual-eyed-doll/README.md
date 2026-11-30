@@ -6,7 +6,7 @@
 
 - 音频：ES8311 音频播放与 ES7210 音频采集，通过 I2C 配置，I2S 引脚见 `config.h`。
 - 显示：沿用当前 ST7789 显示实现；按底板 V0.2 网表配置 SCLK=GPIO9、MOSI=GPIO14、DC=GPIO11、CS=GPIO12、RST=GPIO10，GPIO1 控制背光。
-- 按键：KEY_ON（GPIO8，高电平有效）用于按住说话、启动时进入 Wi-Fi 配网，以及长按 2 秒切换网络；GPIO18、GPIO2 的原有音量配置保留。
+- 按键：KEY_ON（GPIO8，高电平有效）用于按住说话、启动时进入 Wi-Fi 配网，以及长按 2 秒切换网络。
 - 状态灯：GPIO17。
 - 4G：ML307，MCU UART TX=GPIO4、RX=GPIO5，DTR 未连接。H2 的 `EN_4G` 未接 MCU，不作为电源控制脚。
 - IO 扩展器：TCA9554，I2C SDA=GPIO6、SCL=GPIO7，地址 `0x20`；P6 高电平开启 4G 5 V 升压，P7 低电平开启屏幕电源。

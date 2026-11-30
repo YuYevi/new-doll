@@ -98,6 +98,10 @@ private:
     }
 
     void InitializeI2c() {
+        ESP_ERROR_CHECK(gpio_set_level(POWER_EN2_GPIO, POWER_EN2_ACTIVE_LEVEL));
+        ESP_ERROR_CHECK(gpio_set_direction(POWER_EN2_GPIO, GPIO_MODE_OUTPUT));
+        vTaskDelay(pdMS_TO_TICKS(20));
+
         i2c_master_bus_config_t i2c_bus_cfg = {
             .i2c_port = I2C_NUM_1,
             .sda_io_num = I2C_SDA_IO,
