@@ -5,7 +5,7 @@
 ## 硬件接口
 
 - 音频：ES8311 音频播放与 ES7210 音频采集，通过 I2C 配置，I2S 引脚见 `config.h`。
-- 显示：沿用当前 ST7789 显示实现；按底板 V0.2 网表配置 SCLK=GPIO9、MOSI=GPIO14、DC=GPIO11、CS=GPIO12、RST=GPIO10，GPIO1 控制背光。
+- 显示：两个 BOE 0.9 英寸 ST7735S LCD，分辨率均为 128×128，同步显示当前工程界面。SCLK=GPIO9、MOSI=GPIO14、DC=GPIO11、CS1=GPIO12、CS2=GPIO13、RST=GPIO10，GPIO1 控制共用背光；SPI 时钟 40 MHz，双轴镜像，偏移 `(2, 2)`，启用颜色反转。
 - 按键：KEY_ON（GPIO8，高电平有效）用于按住说话、启动时进入 Wi-Fi 配网，以及长按 2 秒切换网络。
 - 状态灯：GPIO17。
 - 4G：ML307，MCU UART TX=GPIO4、RX=GPIO5，DTR 未连接。H2 的 `EN_4G` 未接 MCU，不作为电源控制脚。
