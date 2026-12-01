@@ -1,8 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <cstring>
+#include <string>
 #include <vector>
+#include "board.h"
 #include "esp_blufi_api.h"
 #include "esp_err.h"
 #include "esp_idf_version.h"
@@ -27,6 +30,8 @@ public:
      * @return true if a scan was started (or was already in progress); false on failure.
      */
     bool start_wifi_scan();
+    // 在 WifiStation 之前注册，使手动列表请求优先读取扫描结果。
+    esp_err_t PrepareWifiScanHandler();
 
     /**
      * @brief Initializes the Bluetooth controller, host, and Blufi profile.
@@ -34,6 +39,9 @@ public:
      * @return ESP_OK on success, otherwise an error code.
      */
     esp_err_t init();
+    esp_err_t StartBindMode(BleSetupMode setup_mode);
+    bool IsActive() const { return inited_ && !m_deinited && !m_deinit_in_progress_; }
+    bool NeedsDeinit() const { return inited_ && m_deinit_in_progress_; }
 
     /**
      * @brief Deinitializes Blufi and the Bluetooth stack.
@@ -47,11 +55,31 @@ public:
     Blufi &operator=(const Blufi &) = delete;
 
 private:
-    bool inited_ = false;
+    std::atomic_bool inited_{false};
+    std::atomic_bool m_lifecycle_busy_{false};
+    std::atomic_bool m_deinit_in_progress_{false};
+    std::atomic_bool m_connect_task_active_{false};
+    std::atomic<uint32_t> m_event_callbacks_active_{0};
+    std::atomic<uint32_t> m_session_generation_{0};
+    std::atomic<BleSetupMode> m_setup_mode_{BleSetupMode::WIFI_PROVISION_AND_BIND};
+    esp_event_handler_instance_t m_scan_event_instance = nullptr;
 
     Blufi();
 
     ~Blufi();
+
+    struct ConnectTaskContext {
+        Blufi* self;
+        uint32_t session_id;
+        uint32_t setup_session_id;
+        std::string requested_ssid;
+    };
+    bool IsSessionActive(uint32_t session_id) const {
+        return session_id == m_session_generation_.load() && IsActive();
+    }
+
+    // 调用方已持有 m_lifecycle_busy_。
+    esp_err_t _init_locked();
 
     // Initialization logic
     static esp_err_t _controller_init();
@@ -130,11 +158,11 @@ private:
 
     // State variables
     wifi_config_t m_sta_config{};
-    bool m_ble_is_connected;
+    std::atomic_bool m_ble_is_connected;
     bool m_sta_connected;
     bool m_sta_got_ip;
-    bool m_provisioned;
-    bool m_deinited;
+    std::atomic_bool m_provisioned;
+    std::atomic_bool m_deinited;
     uint8_t m_sta_bssid[6]{};
     uint8_t m_sta_ssid[32]{};
     int m_sta_ssid_len;

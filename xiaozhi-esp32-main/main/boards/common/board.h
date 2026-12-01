@@ -1,15 +1,16 @@
 #ifndef BOARD_H
 #define BOARD_H
 
-#include <http.h>
-#include <web_socket.h>
-#include <mqtt.h>
-#include <udp.h>
-#include <string>
-#include <functional>
-#include <network_interface.h>
 #include <esp_system.h>
 #include <cJSON.h>
+#include <http.h>
+#include <mqtt.h>
+#include <network_interface.h>
+#include <udp.h>
+#include <web_socket.h>
+#include <cstdint>
+#include <functional>
+#include <string>
 
 #include "led/led.h"
 #include "backlight.h"
@@ -39,6 +40,11 @@ enum class PowerSaveLevel {
     LOW_POWER,    // Maximum power saving (lowest power consumption)
     BALANCED,     // Medium power saving (balanced)
     PERFORMANCE,  // No power saving (maximum power consumption / full performance)
+};
+
+enum class BleSetupMode : uint8_t {
+    BIND_ONLY = 0x00,
+    WIFI_PROVISION_AND_BIND = 0x01,
 };
 
 // Network event callback type (event, data)
@@ -89,6 +95,17 @@ public:
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
     virtual std::string GetBoardJson() = 0;
     virtual std::string GetDeviceStatusJson() = 0;
+    virtual bool EnterBleBindMode(BleSetupMode setup_mode = BleSetupMode::BIND_ONLY) {
+        (void)setup_mode;
+        return false;
+    }
+    virtual void ExitBleBindMode() {}
+    virtual bool IsBleBindModeActive() const { return false; }
+    virtual bool AllowAutomaticSetup() const { return true; }
+    virtual void OnSetupModeChanged(bool active, BleSetupMode setup_mode) {
+        (void)active;
+        (void)setup_mode;
+    }
 };
 
 #define DECLARE_BOARD(BOARD_CLASS_NAME) \

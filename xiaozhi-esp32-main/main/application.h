@@ -6,20 +6,24 @@
 #include <freertos/task.h>
 #include <esp_timer.h>
 
-#include <string>
-#include <mutex>
-#include <deque>
-#include <memory>
-#include <functional>
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 
-#include "protocol.h"
-#include "ota.h"
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "notify/notify_player.h"
+#include "ota.h"
+#include "protocol.h"
+#include "setup_session.h"
+
+enum class BleSetupMode : uint8_t;
 
 // Main event bits
 #define MAIN_EVENT_SCHEDULE             (1 << 0)
@@ -110,6 +114,12 @@ public:
      */
     void StopListening();
 
+    // Called from the application task. BLE callbacks use Schedule().
+    void ToggleSetupMode(BleSetupMode setup_mode);
+    void NotifyWifiProvisioned(uint32_t session_id);
+    uint32_t GetSetupSessionId() const { return setup_session_id_.load(); }
+    void PrepareForShutdown();
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
@@ -159,7 +169,18 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
-
+    std::atomic_bool shutting_down_{false};
+    bool network_connected_ = false;
+    std::mutex activation_check_mutex_;
+    SetupSession setup_session_;
+    BleSetupMode setup_mode_{};
+    std::atomic<uint32_t> setup_session_id_{0};
+    TaskHandle_t setup_poll_task_handle_ = nullptr;
+    bool setup_poll_running_ = false;
+    int64_t next_setup_poll_us_ = 0;
+    void HandleSetupTick();
+    void ExitSetupMode(const char* reason);
+    void ObserveSetupActivation(uint32_t session_id, bool pending, int64_t query_started_us);
 
     // Event handlers
     void HandleStateChangedEvent();

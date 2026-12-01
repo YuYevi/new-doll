@@ -15,7 +15,7 @@ public:
     Ota();
     ~Ota();
 
-    NetworkResult<> CheckVersion();
+    NetworkResult<> CheckVersion(bool activation_only = false);
     esp_err_t Activate();
     bool HasActivationChallenge() { return has_activation_challenge_; }
     bool HasNewVersion() { return has_new_version_; }

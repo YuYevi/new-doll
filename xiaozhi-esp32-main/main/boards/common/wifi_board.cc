@@ -54,7 +54,7 @@ void WifiBoard::StartNetwork() {
 
     // Initialize WiFi manager
     WifiManagerConfig config;
-    config.ssid_prefix = "Xiaozhi";
+    config.ssid_prefix = Board::GetInstance().AllowAutomaticSetup() ? "Xiaozhi" : "MMXY";
     config.language = Lang::CODE;
     config.show_ota_config = true;
     config.show_sleep_config = true;
@@ -68,6 +68,14 @@ void WifiBoard::StartNetwork() {
         config.station_hostname = hostname;
     }
     wifi_manager.Initialize(config);
+#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
+    if (!Board::GetInstance().AllowAutomaticSetup()) {
+        const auto error = Blufi::GetInstance().PrepareWifiScanHandler();
+        if (error != ESP_OK) {
+            ESP_LOGE(TAG, "准备手动配网的 Wi-Fi 扫描事件处理器失败：%s", esp_err_to_name(error));
+        }
+    }
+#endif
 
     // Set unified event callback - forward to NetworkEvent with SSID data
     wifi_manager.SetEventCallback([this](WifiEvent event, const std::string& data) {
@@ -107,6 +115,10 @@ void WifiBoard::TryWifiConnect() {
         esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
         WifiManager::GetInstance().StartStation();
     } else {
+        if (!Board::GetInstance().AllowAutomaticSetup()) {
+            ESP_LOGI(TAG, "没有已保存的 Wi-Fi 连接凭据，等待手动配网");
+            return;
+        }
         // No SSID configured, enter config mode
         // Wait for the board version to be shown
         vTaskDelay(pdMS_TO_TICKS(1500));
@@ -119,10 +131,6 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
         case NetworkEvent::Connected:
             // Stop timeout timer
             esp_timer_stop(connect_timer_);
-#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
-            // make sure blufi resources has been released
-            Blufi::GetInstance().deinit();
-#endif
             in_config_mode_ = false;
             ESP_LOGI(TAG, "Connected to WiFi: %s", data.c_str());
             break;
@@ -161,6 +169,10 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
+    if (!Board::GetInstance().AllowAutomaticSetup()) {
+        ESP_LOGW(TAG, "Wi-Fi 连接超时，继续在后台连接");
+        return;
+    }
     ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
 
     WifiManager::GetInstance().StopStation();
@@ -188,8 +200,65 @@ void WifiBoard::StartWifiConfigMode() {
 #elif CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
     auto &blufi = Blufi::GetInstance();
     // initialize esp-blufi protocol
-    blufi.init();
+    esp_err_t ret = blufi.StartBindMode(BleSetupMode::WIFI_PROVISION_AND_BIND);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "初始化 BluFi 配网失败：%s", esp_err_to_name(ret));
+        return;
+    }
+
+    Application::GetInstance().Schedule([]() {
+        Application::GetInstance().Alert(Lang::Strings::WIFI_CONFIG_MODE,
+                                         Lang::Strings::ENTERING_WIFI_CONFIG_MODE, "gear",
+                                         Lang::Sounds::OGG_WIFICONFIG);
+    });
 #endif
+}
+
+bool WifiBoard::EnterBleBindMode(BleSetupMode setup_mode) {
+#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
+    if (!Board::GetInstance().AllowAutomaticSetup() &&
+        setup_mode == BleSetupMode::WIFI_PROVISION_AND_BIND) {
+        // 没有保存凭据时，驱动仍处于 WIFI_MODE_NULL。
+        // 启动 Station，使手动会话在收到 SSID 前也能执行扫描。
+        auto& wifi = WifiManager::GetInstance();
+        if (!wifi.IsInitialized() && !wifi.Initialize())
+            return false;
+        wifi.StartStation();
+    }
+    if (Blufi::GetInstance().StartBindMode(setup_mode) != ESP_OK) {
+        return false;
+    }
+    ble_bind_mode_active_ = true;
+    return true;
+#else
+    return Board::EnterBleBindMode(setup_mode);
+#endif
+}
+
+void WifiBoard::ExitBleBindMode() {
+#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
+    if (!ble_bind_mode_active_ && !Blufi::GetInstance().NeedsDeinit())
+        return;
+    if (Blufi::GetInstance().deinit() == ESP_OK) {
+        ble_bind_mode_active_ = false;
+    }
+#endif
+}
+
+bool WifiBoard::IsBleBindModeActive() const {
+#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
+    return ble_bind_mode_active_ &&
+           (Blufi::GetInstance().IsActive() || Blufi::GetInstance().NeedsDeinit());
+#else
+    return false;
+#endif
+}
+
+void WifiBoard::PrepareNetworkForSleep() {
+    esp_timer_stop(connect_timer_);
+    WifiManager::GetInstance().SetEventCallback({});
+    WifiManager::GetInstance().StopStation();
+    WifiManager::GetInstance().StopConfigAp();
 }
 
 void WifiBoard::EnterWifiConfigMode() {

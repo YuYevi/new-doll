@@ -127,6 +127,8 @@ void Application::Initialize() {
 
     // Set network event callback for UI updates and network state handling
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
+        if (shutting_down_)
+            return;
         auto display = Board::GetInstance().GetDisplay();
 
         switch (event) {
@@ -206,6 +208,9 @@ void Application::Run() {
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
+
+        if (shutting_down_)
+            continue;
 
         if (bits & MAIN_EVENT_ERROR) {
             if (GetDeviceState() == kDeviceStateNotifying) {
@@ -296,6 +301,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
+            HandleSetupTick();
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
@@ -310,12 +316,169 @@ void Application::Run() {
         if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
             HideStartupWakeWordHint();
         }
-        ShowStartupWakeWordHint();
+        if (!setup_session_.IsActive())
+            ShowStartupWakeWordHint();
     }
+}
+
+void Application::ToggleSetupMode(BleSetupMode setup_mode) {
+    if (setup_session_.HasExpired(esp_timer_get_time())) {
+        ExitSetupMode("会话超时");
+    }
+    if (setup_session_.IsActive()) {
+        ExitSetupMode("再次双击电源键");
+        return;
+    }
+
+    if (shutting_down_ || GetDeviceState() == kDeviceStateUpgrading)
+        return;
+    auto& board = Board::GetInstance();
+    // 分配新会话前，先完成尚未结束的清理工作。
+    if (!board.AllowAutomaticSetup() && board.IsBleBindModeActive()) {
+        board.ExitBleBindMode();
+        if (board.IsBleBindModeActive())
+            return;
+    }
+    if (!board.EnterBleBindMode(setup_mode)) {
+        ESP_LOGW(TAG, "无法进入蓝牙配网/绑定模式");
+        return;
+    }
+    if (GetDeviceState() == kDeviceStateNotifying)
+        StopNotification();
+    if (protocol_ && protocol_->IsAudioChannelOpened())
+        protocol_->CloseAudioChannel();
+    const auto state = GetDeviceState();
+    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+        state == kDeviceStateSpeaking)
+        SetDeviceState(kDeviceStateIdle);
+    pending_listening_start_ = false;
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.EnableWakeWordDetection(false);
+    HideStartupWakeWordHint();
+    setup_mode_ = setup_mode;
+    const auto now = esp_timer_get_time();
+    const auto session_id = setup_session_.Start(now);
+    setup_session_id_ = session_id;
+    next_setup_poll_us_ = now;
+    board.OnSetupModeChanged(true, setup_mode_);
+    ESP_LOGI(TAG, "蓝牙配网/绑定会话 %lu 已开始，模式=%u，超时=180秒",
+             static_cast<unsigned long>(session_id), static_cast<unsigned>(setup_mode_));
+    // 进入配网或绑定模式时播放提示音；是否有声由当前音量决定。
+    PlaySound(setup_mode_ == BleSetupMode::WIFI_PROVISION_AND_BIND
+                  ? Lang::Sounds::OGG_WIFICONFIG
+                  : Lang::Sounds::OGG_BT_PAIRING_ON);
+    HandleSetupTick();
+}
+
+void Application::ExitSetupMode(const char* reason) {
+    if (!setup_session_.IsActive())
+        return;
+    ESP_LOGI(TAG, "蓝牙配网/绑定会话 %lu 已结束，原因：%s",
+             static_cast<unsigned long>(setup_session_.Id()), reason);
+    setup_session_id_ = 0;
+    setup_session_.Stop();
+    auto& board = Board::GetInstance();
+    board.OnSetupModeChanged(false, setup_mode_);
+    board.ExitBleBindMode();
+    if (!shutting_down_ && startup_completed_ && GetDeviceState() == kDeviceStateIdle) {
+        audio_service_.EnableWakeWordDetection(true);
+    }
+}
+
+void Application::NotifyWifiProvisioned(uint32_t session_id) {
+    if (session_id == 0 || session_id != setup_session_.Id() ||
+        setup_mode_ != BleSetupMode::WIFI_PROVISION_AND_BIND)
+        return;
+    const auto now = esp_timer_get_time();
+    if (setup_session_.HasExpired(now)) {
+        ExitSetupMode("会话超时");
+        return;
+    }
+    setup_session_.ObserveWifiProvisioned(session_id, now);
+    ESP_LOGI(TAG, "会话 %lu 的 Wi-Fi 配网已完成，等待云端确认绑定",
+             static_cast<unsigned long>(session_id));
+    next_setup_poll_us_ = now;
+    HandleSetupTick();
+}
+
+void Application::ObserveSetupActivation(uint32_t session_id, bool pending,
+                                         int64_t query_started_us) {
+    if (session_id == 0 || session_id != setup_session_.Id())
+        return;
+    const auto now = esp_timer_get_time();
+    if (setup_session_.HasExpired(now)) {
+        ExitSetupMode("会话超时");
+    } else {
+        ESP_LOGI(TAG, "会话 %lu 的云端激活状态：%s", static_cast<unsigned long>(session_id),
+                 pending ? "待激活" : "无待处理激活要求");
+        if (setup_session_.ObserveActivation(session_id, pending, now, query_started_us)) {
+            ExitSetupMode("云端已确认绑定成功");
+        }
+    }
+}
+
+void Application::HandleSetupTick() {
+    auto& board = Board::GetInstance();
+    if (setup_session_.HasExpired(esp_timer_get_time()))
+        ExitSetupMode("会话超时");
+    if (!setup_session_.IsActive()) {
+        board.ExitBleBindMode();
+        return;
+    }
+    const auto now = esp_timer_get_time();
+    if (!network_connected_ || setup_poll_running_ || now < next_setup_poll_us_)
+        return;
+    setup_poll_running_ = true;
+    next_setup_poll_us_ = now + 3000000LL;
+    if (!setup_poll_task_handle_) {
+        const auto created = xTaskCreate(
+            [](void* arg) {
+                auto* app = static_cast<Application*>(arg);
+                while (true) {
+                    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                    std::lock_guard<std::mutex> lock(app->activation_check_mutex_);
+                    const auto session_id = app->setup_session_id_.load();
+                    const auto query_started_us = esp_timer_get_time();
+                    bool success = false;
+                    bool pending = false;
+                    if (session_id != 0 && !app->shutting_down_) {
+                        Ota probe;
+                        success = probe.CheckVersion(/*activation_only=*/true).has_value();
+                        pending = probe.HasActivationCode() || probe.HasActivationChallenge();
+                    }
+                    app->Schedule([app, session_id, query_started_us, success, pending]() {
+                        app->setup_poll_running_ = false;
+                        if (success && app->network_connected_ && !app->shutting_down_) {
+                            app->ObserveSetupActivation(session_id, pending, query_started_us);
+                        }
+                    });
+                }
+            },
+            "setup_check", 8192, this, 2, &setup_poll_task_handle_);
+        if (created != pdPASS) {
+            setup_poll_running_ = false;
+            ESP_LOGW(TAG, "创建配网/绑定状态查询任务失败");
+            return;
+        }
+    }
+    xTaskNotifyGive(setup_poll_task_handle_);
+}
+
+void Application::PrepareForShutdown() {
+    shutting_down_ = true;
+    ExitSetupMode("设备关机");
+    Board::GetInstance().ExitBleBindMode();
+    esp_timer_stop(clock_timer_handle_);
+    HideStartupWakeWordHint();
+    StopNotification();
+    if (protocol_ && protocol_->IsAudioChannelOpened())
+        protocol_->CloseAudioChannel();
+    audio_service_.Stop();
 }
 
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+    network_connected_ = true;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -342,6 +505,7 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
+    network_connected_ = false;
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateNotifying) {
@@ -403,6 +567,9 @@ void Application::ActivationTask() {
 
     // Check for new firmware version
     CheckNewVersion();
+
+    if (shutting_down_)
+        return;
 
     // Initialize the protocol
     InitializeProtocol();
@@ -488,7 +655,22 @@ void Application::CheckNewVersion() {
         auto display = board.GetDisplay();
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
-        auto check = ota_->CheckVersion();
+        if (shutting_down_)
+            return;
+        NetworkResult<> check;
+        {
+            std::lock_guard<std::mutex> lock(activation_check_mutex_);
+            const auto session_id = setup_session_id_.load();
+            const auto query_started_us = esp_timer_get_time();
+            check = ota_->CheckVersion();
+            const bool pending = ota_->HasActivationCode() || ota_->HasActivationChallenge();
+            if (check && session_id != 0) {
+                Schedule([this, session_id, pending, query_started_us]() {
+                    if (network_connected_)
+                        ObserveSetupActivation(session_id, pending, query_started_us);
+                });
+            }
+        }
         if (!check) {
             retry_count++;
             if (retry_count >= MAX_RETRY) {
@@ -529,7 +711,7 @@ void Application::CheckNewVersion() {
         retry_count = 0;
         retry_delay = 10;  // Reset retry delay
 
-        if (ota_->HasNewVersion()) {
+        if (ota_->HasNewVersion() && setup_session_id_.load() == 0) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
                 return;  // This line will never be reached after reboot
             }
@@ -545,14 +727,24 @@ void Application::CheckNewVersion() {
 
         display->SetStatus(Lang::Strings::ACTIVATION);
         // Activation code is shown to the user and waiting for the user to input
-        if (ota_->HasActivationCode()) {
+        if (board.AllowAutomaticSetup() && ota_->HasActivationCode()) {
             ShowActivationCode(ota_->GetActivationCode(), ota_->GetActivationMessage());
+        }
+
+        if (!board.AllowAutomaticSetup() && ota_->HasActivationCode()) {
+            // The app completes code binding; signed challenges still use Activate().
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            continue;
         }
 
         // This will block the loop until the activation is done or timeout
         for (int i = 0; i < 10; ++i) {
             ESP_LOGI(TAG, "Activating... %d/%d", i + 1, 10);
-            esp_err_t err = ota_->Activate();
+            esp_err_t err;
+            {
+                std::lock_guard<std::mutex> lock(activation_check_mutex_);
+                err = ota_->Activate();
+            }
             if (err == ESP_OK) {
                 break;
             } else if (err == ESP_ERR_TIMEOUT) {
@@ -816,6 +1008,10 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
 void Application::HandleToggleChatEvent() {
+    if (!Board::GetInstance().AllowAutomaticSetup() && !startup_completed_)
+        return;
+    if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
+        return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -852,12 +1048,16 @@ void Application::HandleToggleChatEvent() {
         SetListeningMode(mode);
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
+        protocol_->CloseAudioChannel();
+        SetDeviceState(kDeviceStateIdle);
     } else if (state == kDeviceStateListening) {
         protocol_->CloseAudioChannel();
     }
 }
 
 void Application::ContinueOpenAudioChannel(ListeningMode mode) {
+    if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
+        return;
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
         return;
@@ -880,6 +1080,10 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
+    if (!Board::GetInstance().AllowAutomaticSetup() && !startup_completed_)
+        return;
+    if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
+        return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -933,6 +1137,8 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
+        return;
     if (!protocol_) {
         return;
     }
@@ -970,6 +1176,8 @@ void Application::HandleWakeWordDetectedEvent() {
 }
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+    if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
+        return;
     // Must run in the main task with the device in idle state
     audio_service_.EncodeWakeWord();
 
@@ -994,6 +1202,8 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
 }
 
 void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+    if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
+        return;
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
         return;
@@ -1055,7 +1265,8 @@ void Application::HandleStateChangedEvent() {
                     "neutral");  // Then set emotion (wechat mode checks child count)
             }
             audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(true);
+            audio_service_.EnableWakeWordDetection(!setup_session_.IsActive() &&
+                                                   !board.IsBleBindModeActive());
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1175,6 +1386,8 @@ void Application::HideStartupWakeWordHint() {
 }
 
 void Application::StartListeningAudio() {
+    if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
+        return;
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
     if (GetDeviceState() != kDeviceStateListening) {
@@ -1371,6 +1584,9 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
+    if (shutting_down_ || setup_session_id_.load() != 0 ||
+        Board::GetInstance().IsBleBindModeActive())
+        return;
     if (!protocol_) {
         return;
     }
@@ -1404,6 +1620,8 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 }
 
 bool Application::CanEnterSleepMode() {
+    if (setup_session_id_.load() != 0 || Board::GetInstance().IsBleBindModeActive())
+        return false;
     if (GetDeviceState() != kDeviceStateIdle) {
         return false;
     }

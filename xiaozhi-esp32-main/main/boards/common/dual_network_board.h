@@ -1,10 +1,11 @@
 #ifndef DUAL_NETWORK_BOARD_H
 #define DUAL_NETWORK_BOARD_H
 
-#include "board.h"
-#include "wifi_board.h"
-#include "ml307_board.h"
+#include <atomic>
 #include <memory>
+#include "board.h"
+#include "ml307_board.h"
+#include "wifi_board.h"
 
 //enum NetworkType
 enum class NetworkType {
@@ -17,6 +18,7 @@ class DualNetworkBoard : public Board {
 private:
     // 使用基类指针存储当前活动的板卡
     std::unique_ptr<Board> current_board_;
+    std::atomic_bool ble_bind_mode_active_{false};
     NetworkType network_type_ = NetworkType::ML307;  // Default to ML307
 
     // ML307的引脚配置
@@ -45,7 +47,12 @@ public:
     
     // 获取当前活动的板卡引用
     Board& GetCurrentBoard() const { return *current_board_; }
-    
+
+    void PrepareNetworkForSleep();
+    bool EnterBleBindMode(BleSetupMode setup_mode = BleSetupMode::BIND_ONLY) override;
+    void ExitBleBindMode() override;
+    bool IsBleBindModeActive() const override;
+
     // 重写Board接口
     virtual std::string GetBoardType() override;
     virtual void StartNetwork() override;

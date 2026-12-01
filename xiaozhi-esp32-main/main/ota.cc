@@ -89,7 +89,7 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 }
 
 // Device-facing OTA contract: docs/ota.md.
-NetworkResult<> Ota::CheckVersion() {
+NetworkResult<> Ota::CheckVersion(bool activation_only) {
     auto& board = Board::GetInstance();
     auto app_desc = esp_app_get_description();
 
@@ -177,6 +177,11 @@ NetworkResult<> Ota::CheckVersion() {
         if (cJSON_IsNumber(timeout_ms)) {
             activation_timeout_ms_ = timeout_ms->valueint;
         }
+    }
+
+    if (activation_only) {
+        cJSON_Delete(root);
+        return {};
     }
 
     has_mqtt_config_ = false;

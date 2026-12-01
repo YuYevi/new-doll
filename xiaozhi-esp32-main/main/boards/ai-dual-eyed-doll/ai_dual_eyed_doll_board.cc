@@ -1,15 +1,18 @@
-#include "dual_network_board.h"
-#include "codecs/es8311_audio_codec.h"
-#include "codecs/box_audio_codec.h"
-#include "display/lcd_display.h"
-#include "system_reset.h"
+#include <esp_lvgl_port.h>
+#include <esp_sleep.h>
 #include "application.h"
-#include "button.h"
-#include "config.h"
-#include "mcp_server.h"
-#include "led/gpio_led.h"
 #include "assets/lang_config.h"
+#include "button.h"
+#include "codecs/box_audio_codec.h"
+#include "codecs/es8311_audio_codec.h"
+#include "common/board_power.h"
 #include "common/lsm6ds3tr_c.h"
+#include "config.h"
+#include "display/lcd_display.h"
+#include "dual_network_board.h"
+#include "led/gpio_led.h"
+#include "mcp_server.h"
+#include "system_reset.h"
 
 #include <atomic>
 #include <memory>
@@ -66,7 +69,11 @@ class AiDualEyedDollBoard : public DualNetworkBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
     esp_io_expander_handle_t io_expander_ = nullptr;
-    Button boot_button_;
+    std::unique_ptr<Button> boot_button_;
+    std::atomic_bool shutting_down_{false};
+    bool power_button_released_ = false;
+    bool power_press_accepted_ = false;
+    esp_lcd_panel_handle_t lcd_panel_ = nullptr;
     LcdDisplay *display_;
     i2c_master_bus_handle_t codec_i2c_bus_;
     adc_oneshot_unit_handle_t adc1_handle_;
@@ -133,19 +140,76 @@ private:
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
 
-    void InitializeTca9554() {
-        ESP_ERROR_CHECK(esp_io_expander_new_i2c_tca9554(i2c_bus_, I2C_ADDRESS, &io_expander_));
+    void InitializeTca9554() { io_expander_ = DollPower::InitializeExpander(i2c_bus_); }
 
-        // P0～P5 为输入，P6、P7 控制外设电源。
-        ESP_ERROR_CHECK(esp_io_expander_set_dir(io_expander_, 0x3F, IO_EXPANDER_INPUT));
-        ESP_ERROR_CHECK(esp_io_expander_set_dir(
-            io_expander_, IO_EXPANDER_4G_ENABLE | IO_EXPANDER_LCD_ENABLE, IO_EXPANDER_OUTPUT));
-        // P7：Power_EN1，低电平开启屏幕电源。
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_LCD_ENABLE, 0));
-        // P6：Power_EN3，仅在 4G 模式开启模组升压电源。
-        ESP_ERROR_CHECK(esp_io_expander_set_level(io_expander_, IO_EXPANDER_4G_ENABLE,
-                                                  GetNetworkType() == NetworkType::ML307));
-        vTaskDelay(pdMS_TO_TICKS(100));  // 等待外设电源稳定，再初始化屏幕和启动网络。
+    bool QualifyPowerOn() {
+        const bool ext0_wakeup =
+            (esp_sleep_get_wakeup_causes() & (1UL << ESP_SLEEP_WAKEUP_EXT0)) != 0;
+        if (esp_reset_reason() != ESP_RST_POWERON && !ext0_wakeup)
+            return true;
+        ESP_LOGI(TAG, "长按电源键 %d 毫秒开机", POWER_BUTTON_HOLD_MS);
+        const auto start = esp_timer_get_time();
+        while (esp_timer_get_time() - start < POWER_BUTTON_HOLD_MS * 1000LL) {
+            if (gpio_get_level(BOOT_BUTTON_GPIO) != POWER_BUTTON_ACTIVE_LEVEL)
+                return false;
+            vTaskDelay(pdMS_TO_TICKS(POWER_BUTTON_POLL_MS));
+        }
+        return gpio_get_level(BOOT_BUTTON_GPIO) == POWER_BUTTON_ACTIVE_LEVEL;
+    }
+
+    void ConfigureWakeAndPowerOff() {
+        DollPower::HoldOffState(io_expander_);
+        // 按住关机时先关闭外设，连续松开 100 毫秒后再开启高电平唤醒。
+        int released_samples = 0;
+        while (released_samples < 5) {
+            released_samples = gpio_get_level(BOOT_BUTTON_GPIO) != POWER_BUTTON_ACTIVE_LEVEL
+                                   ? released_samples + 1
+                                   : 0;
+            vTaskDelay(pdMS_TO_TICKS(POWER_BUTTON_POLL_MS));
+        }
+        ESP_ERROR_CHECK(esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL));
+        ESP_ERROR_CHECK(rtc_gpio_set_direction(BOOT_BUTTON_GPIO, RTC_GPIO_MODE_INPUT_ONLY));
+        ESP_ERROR_CHECK(rtc_gpio_pullup_dis(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(rtc_gpio_pulldown_en(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(rtc_gpio_init(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(BOOT_BUTTON_GPIO, POWER_BUTTON_ACTIVE_LEVEL));
+        ESP_LOGI(TAG, "外设已关闭，进入深睡，GPIO8 高电平唤醒");
+        esp_deep_sleep_start();
+    }
+
+    void Shutdown() {
+        Application::GetInstance().PrepareForShutdown();
+        PrepareNetworkForSleep();
+        esp_timer_stop(touch_timer_);
+        esp_timer_stop(battery_timer_);
+        static_cast<GpioLed*>(GetLed())->TurnOff();
+        GetBacklight()->SetBrightness(0);
+        // 松键等待和外设收尾在独立任务运行。
+        ESP_ERROR_CHECK(xTaskCreate(
+                            [](void* arg) {
+                                auto* self = static_cast<AiDualEyedDollBoard*>(arg);
+                                while (self->IsBleBindModeActive()) {
+                                    self->ExitBleBindMode();
+                                    vTaskDelay(pdMS_TO_TICKS(20));
+                                }
+                                if (self->imu_)
+                                    self->imu_->Stop();
+                                vTaskDelay(pdMS_TO_TICKS(550));
+                                self->GetAudioCodec()->EnableInput(false);
+                                self->GetAudioCodec()->EnableOutput(false);
+                                ESP_ERROR_CHECK(lvgl_port_stop());
+                                {
+                                    DisplayLockGuard lock(self->display_);
+                                    ESP_ERROR_CHECK(
+                                        esp_lcd_panel_disp_on_off(self->lcd_panel_, false));
+                                }
+                                ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0));
+                                ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0));
+                                self->ConfigureWakeAndPowerOff();
+                            },
+                            "doll_poweroff", 4096, this, 5, nullptr) == pdPASS
+                            ? ESP_OK
+                            : ESP_ERR_NO_MEM);
     }
 
     void InitializeSpi()
@@ -161,17 +225,47 @@ private:
     }
 
     void InitializeButtons() {
-        boot_button_.OnClick([this]() {
-            auto& app = Application::GetInstance();
-            if (GetNetworkType() == NetworkType::WIFI &&
-                app.GetDeviceState() == kDeviceStateStarting) {
-                auto& wifi_board = static_cast<WifiBoard&>(GetCurrentBoard());
-                wifi_board.EnterWifiConfigMode();
-            }
+        boot_button_ = std::make_unique<Button>(BOOT_BUTTON_GPIO, true, POWER_BUTTON_HOLD_MS);
+        power_button_released_ = gpio_get_level(BOOT_BUTTON_GPIO) != POWER_BUTTON_ACTIVE_LEVEL;
+        boot_button_->OnPressDown([this]() { power_press_accepted_ = power_button_released_; });
+        boot_button_->OnPressUp([this]() { power_button_released_ = true; });
+        boot_button_->OnClick([this]() {
+            if (!power_press_accepted_ || shutting_down_)
+                return;
+            Application::GetInstance().Schedule([this]() {
+                if (shutting_down_)
+                    return;
+                Application::GetInstance().ToggleChatState();
+            });
         });
-        boot_button_.OnLongPress([this]() { SwitchNetworkType(); });
-        boot_button_.OnPressDown([this]() { Application::GetInstance().StartListening(); });
-        boot_button_.OnPressUp([this]() { Application::GetInstance().StopListening(); });
+        boot_button_->OnDoubleClick([this]() {
+            ESP_LOGI(TAG, "电源键双击");
+            if (!power_press_accepted_ || shutting_down_)
+                return;
+            Application::GetInstance().Schedule([this]() {
+                if (!shutting_down_)
+                    Application::GetInstance().ToggleSetupMode(
+                        GetNetworkType() == NetworkType::WIFI
+                            ? BleSetupMode::WIFI_PROVISION_AND_BIND
+                            : BleSetupMode::BIND_ONLY);
+            });
+        });
+        boot_button_->OnMultipleClick(
+            [this]() {
+                if (!power_press_accepted_ || shutting_down_)
+                    return;
+                Application::GetInstance().Schedule([this]() {
+                    if (!shutting_down_)
+                        SwitchNetworkType();
+                });
+            },
+            3);
+        boot_button_->OnLongPress([this]() {
+            // 忽略开机时的首次持续按压，直到松开并重新按下。
+            if (!power_press_accepted_ || shutting_down_.exchange(true))
+                return;
+            Application::GetInstance().Schedule([this]() { Shutdown(); });
+        });
     }
 
     void InitializeSt7789Display()
@@ -210,6 +304,7 @@ private:
         panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR;
         panel_config.bits_per_pixel = DISPLAY_BITS_PER_PIXEL;
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
+        lcd_panel_ = panel;
         ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, false));
         for (const auto& item : kBoePanelInit) {
@@ -400,12 +495,16 @@ private:
 
 public:
     AiDualEyedDollBoard()
-        : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE),
-          boot_button_(BOOT_BUTTON_GPIO, true, 2000) {
+        : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE) {
         ESP_LOGI(TAG, "Initializing AiDualEyedDoll Board");
-        InitializeCodecI2c();
+        DollPower::RestoreSafeState();
         InitializeI2c();
         InitializeTca9554();
+        if (!QualifyPowerOn())
+            ConfigureWakeAndPowerOff();
+        DollPower::EnablePeripherals(io_expander_, GetNetworkType() == NetworkType::ML307);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        InitializeCodecI2c();
         InitializeSpi();
         InitializeSt7789Display();
         InitializeInputs();
@@ -438,6 +537,21 @@ public:
 #elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
             ESP_ERROR_CHECK(adc_cali_delete_scheme_line_fitting(adc1_cali_handle_));
 #endif
+        }
+    }
+
+    bool AllowAutomaticSetup() const override { return false; }
+
+    void OnSetupModeChanged(bool active, BleSetupMode mode) override {
+        if (!display_ || shutting_down_)
+            return;
+        if (active) {
+            display_->ShowNotification(
+                mode == BleSetupMode::WIFI_PROVISION_AND_BIND ? "蓝牙配网与绑定" : "蓝牙绑定",
+                180000);
+            display_->SetEmotion("neutral");
+        } else {
+            display_->ShowNotification("蓝牙会话已结束");
         }
     }
 

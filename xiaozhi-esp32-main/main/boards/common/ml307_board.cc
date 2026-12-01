@@ -29,6 +29,8 @@ void Ml307Board::SetNetworkEventCallback(NetworkEventCallback callback) {
 }
 
 void Ml307Board::OnNetworkEvent(NetworkEvent event, const std::string& data) {
+    if (network_stop_requested_)
+        return;
     switch (event) {
         case NetworkEvent::ModemDetecting:
             ESP_LOGI(TAG, "Detecting modem...");
@@ -64,22 +66,36 @@ void Ml307Board::OnNetworkEvent(NetworkEvent event, const std::string& data) {
     }
 }
 
+bool Ml307Board::RetryDelay(int milliseconds) {
+    for (int elapsed = 0; elapsed < milliseconds; elapsed += 100) {
+        if (network_stop_requested_)
+            return false;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return !network_stop_requested_;
+}
+
 void Ml307Board::NetworkTask() {
     // Notify modem detection started
     OnNetworkEvent(NetworkEvent::ModemDetecting);
 
     // Try to detect modem with retry limit
     int detect_retries = 0;
-    while (detect_retries < MODEM_DETECT_MAX_RETRIES) {
-        auto detected = AtModem::Detect(tx_pin_, rx_pin_, dtr_pin_, 921600);
+    while (detect_retries < MODEM_DETECT_MAX_RETRIES && !network_stop_requested_) {
+        auto detected = AtModem::Detect(tx_pin_, rx_pin_, dtr_pin_, 921600, 1000);
+        if (network_stop_requested_)
+            return;
         if (detected) {
             modem_ = std::move(*detected);
             break;
         }
         detect_retries++;
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!RetryDelay(1000))
+            return;
     }
 
+    if (network_stop_requested_)
+        return;
     if (modem_ == nullptr) {
         ESP_LOGE(TAG, "Failed to detect modem after %d retries", MODEM_DETECT_MAX_RETRIES);
         OnNetworkEvent(NetworkEvent::ModemErrorInitFailed);
@@ -104,8 +120,10 @@ void Ml307Board::NetworkTask() {
 
     // Wait for network ready with retry limit
     int reg_retries = 0;
-    while (reg_retries < NETWORK_REG_MAX_RETRIES) {
-        auto result = modem_->WaitForNetworkReady();
+    while (reg_retries < NETWORK_REG_MAX_RETRIES && !network_stop_requested_) {
+        auto result = modem_->WaitForNetworkReady(30000);
+        if (network_stop_requested_)
+            return;
         if (result == NetworkStatus::Ready) {
             break;
         } else if (result == NetworkStatus::ErrorInsertPin) {
@@ -116,9 +134,12 @@ void Ml307Board::NetworkTask() {
             OnNetworkEvent(NetworkEvent::ModemErrorTimeout);
         }
         reg_retries++;
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        if (!RetryDelay(10000))
+            return;
     }
 
+    if (network_stop_requested_)
+        return;
     if (!modem_->network_ready()) {
         ESP_LOGE(TAG, "Failed to register network after %d retries", NETWORK_REG_MAX_RETRIES);
         return;
@@ -134,6 +155,8 @@ void Ml307Board::NetworkTask() {
 }
 
 void Ml307Board::StartNetwork() {
+    if (network_stop_requested_ || network_started_.exchange(true))
+        return;
     // Create network initialization task and return immediately
     xTaskCreate([](void* arg) {
         Ml307Board* board = static_cast<Ml307Board*>(arg);

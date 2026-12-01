@@ -1,18 +1,35 @@
 #include "blufi.h"
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
+#include <utility>
 #include <vector>
+#include "application.h"
 #include "esp_bt.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/task.h"
+#include "system_info.h"
 #include "wifi_manager.h"
 
-#define BLUFI_DEVICE_NAME "Xiaozhi-Blufi"
+#define BLUFI_DEVICE_NAME "MMXY"
+
+static std::string GetBlufiDeviceName() {
+    uint8_t mac[6] = {};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        return BLUFI_DEVICE_NAME;
+    }
+
+    char device_name[32];
+    snprintf(device_name, sizeof(device_name), "%s-%02X%02X", BLUFI_DEVICE_NAME, mac[4], mac[5]);
+    return device_name;
+}
 
 #ifdef CONFIG_BT_BLUEDROID_ENABLED
 #include "esp_bt_device.h"
@@ -61,6 +78,160 @@ void esp_blufi_btc_deinit(void);
 
 static const char* BLUFI_TAG = "BLUFI_CLASS";
 
+#ifdef CONFIG_BT_BLUEDROID_ENABLED
+namespace {
+
+uint8_t blufi_identity_scan_rsp[30] = {};
+
+int HexValue(char value) {
+    if (value >= '0' && value <= '9') {
+        return value - '0';
+    }
+    if (value >= 'a' && value <= 'f') {
+        return value - 'a' + 10;
+    }
+    if (value >= 'A' && value <= 'F') {
+        return value - 'A' + 10;
+    }
+    return -1;
+}
+
+bool ParseUuid(const std::string& value, uint8_t output[16]) {
+    size_t byte_index = 0;
+    int high_nibble = -1;
+
+    for (char character : value) {
+        if (character == '-') {
+            continue;
+        }
+
+        const int nibble = HexValue(character);
+        if (nibble < 0) {
+            return false;
+        }
+        if (high_nibble < 0) {
+            high_nibble = nibble;
+        } else {
+            if (byte_index >= 16) {
+                return false;
+            }
+            output[byte_index++] = static_cast<uint8_t>((high_nibble << 4) | nibble);
+            high_nibble = -1;
+        }
+    }
+
+    return byte_index == 16 && high_nibble < 0;
+}
+
+bool ParseMacAddress(const std::string& value, uint8_t output[6]) {
+    if (value.size() != 17) {
+        return false;
+    }
+
+    for (size_t i = 0; i < 6; ++i) {
+        const size_t offset = i * 3;
+        if (i < 5 && value[offset + 2] != ':') {
+            return false;
+        }
+
+        const int high_nibble = HexValue(value[offset]);
+        const int low_nibble = HexValue(value[offset + 1]);
+        if (high_nibble < 0 || low_nibble < 0) {
+            return false;
+        }
+        output[i] = static_cast<uint8_t>((high_nibble << 4) | low_nibble);
+    }
+
+    return true;
+}
+
+esp_err_t ConfigureBlufiIdentityScanResponse(BleSetupMode setup_mode) {
+    uint8_t client_id[16] = {};
+    uint8_t device_id[6] = {};
+    auto& board = Board::GetInstance();
+
+    if (!ParseUuid(board.GetUuid(), client_id) ||
+        !ParseMacAddress(SystemInfo::GetMacAddress(), device_id)) {
+        ESP_LOGE(BLUFI_TAG, "蓝牙扫描响应中的客户端标识或设备标识编码失败");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // [长度、服务数据、UUID(0xffff)、类型、版本、字段、设备 ID、客户端 ID、模式]
+    blufi_identity_scan_rsp[0] = sizeof(blufi_identity_scan_rsp) - 1;
+    blufi_identity_scan_rsp[1] = 0x16;
+    blufi_identity_scan_rsp[2] = 0xff;
+    blufi_identity_scan_rsp[3] = 0xff;
+    blufi_identity_scan_rsp[4] = 0x01;
+    blufi_identity_scan_rsp[5] = 0x02;
+    blufi_identity_scan_rsp[6] = 0x07;
+    memcpy(blufi_identity_scan_rsp + 7, device_id, sizeof(device_id));
+    memcpy(blufi_identity_scan_rsp + 13, client_id, sizeof(client_id));
+    blufi_identity_scan_rsp[29] = static_cast<uint8_t>(setup_mode);
+
+    return esp_ble_gap_config_scan_rsp_data_raw(blufi_identity_scan_rsp,
+                                                sizeof(blufi_identity_scan_rsp));
+}
+
+// 传统广播数据限制为 31 字节。SDK 默认还包含发射功率和连接间隔，
+// 会截断 UTF-8 设备名称。
+// 在 ADV 中保留完整名称和 BLUFI 服务 UUID；身份信息放在 SCAN_RSP 中。
+void StartBlufiAdvertising() {
+    const auto name = GetBlufiDeviceName();
+    if (name.size() > 22) {
+        ESP_LOGE(BLUFI_TAG, "蓝牙设备名称超出广播容量");
+        return;
+    }
+    uint8_t data[31] = {2, 0x01, 0x06, 3, 0x03, 0xff, 0xff};
+    data[7] = static_cast<uint8_t>(name.size() + 1);
+    data[8] = 0x09;  // 完整本地名称（UTF-8）。
+    memcpy(data + 9, name.data(), name.size());
+    const auto error = esp_ble_gap_config_adv_data_raw(data, name.size() + 9);
+    if (error != ESP_OK) {
+        ESP_LOGE(BLUFI_TAG, "配置蓝牙广播失败：%s", esp_err_to_name(error));
+    }
+}
+
+void BlufiGapEventHandler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
+    if (event == ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT) {
+        if (param == nullptr || param->adv_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+            ESP_LOGE(BLUFI_TAG, "配置蓝牙广播数据失败");
+            return;
+        }
+        if (Blufi::GetInstance().IsActive()) {
+            static esp_ble_adv_params_t params = {};
+            params.adv_int_min = 0x100;
+            params.adv_int_max = 0x100;
+            params.adv_type = ADV_TYPE_IND;
+            params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+            params.channel_map = ADV_CHNL_ALL;
+            params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
+            const auto error = esp_ble_gap_start_advertising(&params);
+            if (error != ESP_OK) {
+                ESP_LOGE(BLUFI_TAG, "启动蓝牙广播失败：%s", esp_err_to_name(error));
+            }
+        }
+        return;
+    }
+
+    if (event == ESP_GAP_BLE_SCAN_RSP_DATA_RAW_SET_COMPLETE_EVT) {
+        if (param == nullptr || param->scan_rsp_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+            ESP_LOGE(BLUFI_TAG, "配置蓝牙设备身份扫描响应失败");
+        }
+        if (Blufi::GetInstance().IsActive()) {
+            StartBlufiAdvertising();
+        }
+        return;
+    }
+    esp_blufi_gap_event_handler(event, param);
+}
+
+}  // namespace
+#endif
+
+#ifndef CONFIG_BT_BLUEDROID_ENABLED
+static void StartBlufiAdvertising() { esp_blufi_adv_start(); }
+#endif
+
 static wifi_mode_t GetWifiModeWithFallback(const WifiManager& wifi) {
     if (wifi.IsConfigMode()) {
         return WIFI_MODE_AP;
@@ -100,61 +271,145 @@ Blufi::~Blufi() {
     }
 }
 
-esp_err_t Blufi::init() {
-    esp_err_t ret = ESP_FAIL;
-    inited_ = true;
-    m_provisioned = false;
-    m_deinited = false;
-
-    // Start WiFi scan early to have results ready when user connects
-    auto& wifi_manager = WifiManager::GetInstance();
-    if (!wifi_manager.IsInitialized() || !wifi_manager.IsConfigMode()) {
-        // start scan immediately
-        start_wifi_scan();
-    } else {
-        ESP_LOGE(BLUFI_TAG,
-                 "Blufi and WiFi hotspot network configuration cannot "
-                 "be used simultaneously.");
-        return ret;
+esp_err_t Blufi::StartBindMode(BleSetupMode setup_mode) {
+    if (m_lifecycle_busy_.exchange(true)) {
+        return ESP_ERR_INVALID_STATE;
     }
+    if (m_deinit_in_progress_ || m_connect_task_active_ || (inited_ && m_provisioned)) {
+        m_lifecycle_busy_ = false;
+        return ESP_ERR_INVALID_STATE;
+    }
+    const auto previous_mode = m_setup_mode_.exchange(setup_mode);
+    if (IsActive()) {
+        if (previous_mode != setup_mode) {
+            m_send_list_after_scan = false;
+            if (m_scan_in_progress) {
+                esp_wifi_scan_stop();
+            }
+            m_scan_in_progress = false;
+            m_ap_records.clear();
+#ifdef CONFIG_BT_BLUEDROID_ENABLED
+            esp_blufi_adv_stop();
+            const auto ret = ConfigureBlufiIdentityScanResponse(setup_mode);
+            if (ret != ESP_OK) {
+                m_setup_mode_ = previous_mode;
+                m_lifecycle_busy_ = false;
+                return ret;
+            }
+#endif
+            if (setup_mode == BleSetupMode::WIFI_PROVISION_AND_BIND) {
+                m_scan_should_save_ssid = true;
+                start_wifi_scan();
+            }
+        } else if (!m_ble_is_connected) {
+            StartBlufiAdvertising();
+        }
+        m_lifecycle_busy_ = false;
+        return ESP_OK;
+    }
+    return _init_locked();
+}
 
+esp_err_t Blufi::init() {
+    if (m_lifecycle_busy_.exchange(true)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return _init_locked();
+}
+
+esp_err_t Blufi::_init_locked() {
+    if (IsActive()) {
+        m_lifecycle_busy_ = false;
+        return ESP_OK;
+    }
+    if (m_deinit_in_progress_ || m_connect_task_active_ ||
+        (m_setup_mode_ == BleSetupMode::WIFI_PROVISION_AND_BIND &&
+         WifiManager::GetInstance().IsConfigMode())) {
+        m_lifecycle_busy_ = false;
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = ESP_OK;
+    ++m_session_generation_;
+    m_provisioned = false;
+    memset(&m_sta_config, 0, sizeof(m_sta_config));
+    m_deinited = false;
+    m_ble_is_connected = false;
+    m_scan_in_progress = false;
+    m_send_list_after_scan = false;
+    m_scan_should_save_ssid = true;
+    m_ap_records.clear();
 #if CONFIG_BT_CONTROLLER_ENABLED || !CONFIG_BT_NIMBLE_ENABLED
     ret = _controller_init();
-    if (ret) {
-        ESP_LOGE(BLUFI_TAG, "BLUFI controller init failed: %s", esp_err_to_name(ret));
+    if (ret != ESP_OK) {
+        if (m_scan_event_instance && Board::GetInstance().AllowAutomaticSetup()) {
+            esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
+                                                  m_scan_event_instance);
+            m_scan_event_instance = nullptr;
+        }
+        m_deinited = true;
+        m_lifecycle_busy_ = false;
         return ret;
     }
 #endif
-
+    inited_ = true;
     ret = _host_and_cb_init();
-    if (ret) {
-        ESP_LOGE(BLUFI_TAG, "BLUFI host and cb init failed: %s", esp_err_to_name(ret));
+    if (ret != ESP_OK) {
+        m_lifecycle_busy_ = false;
+        deinit();
         return ret;
     }
-
+    if (m_setup_mode_ == BleSetupMode::WIFI_PROVISION_AND_BIND) {
+        start_wifi_scan();
+    }
+    m_lifecycle_busy_ = false;
     ESP_LOGI(BLUFI_TAG, "BLUFI VERSION %04x", esp_blufi_get_version());
     return ESP_OK;
 }
 
 esp_err_t Blufi::deinit() {
-    esp_err_t ret = ESP_OK;
-
-    if (inited_) {
-        if (m_deinited) {
-            return ESP_OK;
-        }
-        m_deinited = true;
-        ret = _host_deinit();
-        if (ret) {
-            ESP_LOGE(BLUFI_TAG, "Host deinit failed: %s", esp_err_to_name(ret));
-        }
-#if CONFIG_BT_CONTROLLER_ENABLED || !CONFIG_BT_NIMBLE_ENABLED
-        ret = _controller_deinit();
-        if (ret) {
-            ESP_LOGE(BLUFI_TAG, "Controller deinit failed: %s", esp_err_to_name(ret));
-        }
-#endif
+    if (m_lifecycle_busy_.exchange(true)) {
+        return ESP_ERR_INVALID_STATE;
     }
+    if (!inited_) {
+        m_lifecycle_busy_ = false;
+        return ESP_OK;
+    }
+    if (!m_deinit_in_progress_.exchange(true)) {
+        m_deinited = true;
+        ++m_session_generation_;
+        esp_blufi_adv_stop();
+    }
+    // 回调和连接任务先观察到会话失效并退出，主任务下个时钟周期重试清理。
+    if (m_event_callbacks_active_ != 0 || m_connect_task_active_) {
+        m_lifecycle_busy_ = false;
+        return ESP_ERR_INVALID_STATE;
+    }
+    // 在各次 BLE 会话之间保持手动扫描处理器先于 WifiStation 注册。
+    // BLE 未激活时，该处理器不读取扫描结果，交由后台网络流程处理。
+    if (m_scan_event_instance && Board::GetInstance().AllowAutomaticSetup()) {
+        esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
+                                              m_scan_event_instance);
+        m_scan_event_instance = nullptr;
+    }
+    if (m_scan_in_progress) {
+        esp_wifi_scan_stop();
+    }
+    m_scan_in_progress = false;
+    m_send_list_after_scan = false;
+    m_scan_should_save_ssid = true;
+    m_ap_records.clear();
+    esp_err_t ret = _host_deinit();
+    _security_deinit();
+#if CONFIG_BT_CONTROLLER_ENABLED || !CONFIG_BT_NIMBLE_ENABLED
+    const esp_err_t controller_ret = _controller_deinit();
+    if (ret == ESP_OK) {
+        ret = controller_ret;
+    }
+#endif
+    inited_ = false;
+    m_ble_is_connected = false;
+    m_deinit_in_progress_ = false;
+    m_lifecycle_busy_ = false;
     return ret;
 }
 
@@ -193,7 +448,7 @@ esp_err_t Blufi::_host_deinit() {
 }
 
 esp_err_t Blufi::_gap_register_callback() {
-    esp_err_t rc = esp_ble_gap_register_callback(esp_blufi_gap_event_handler);
+    esp_err_t rc = esp_ble_gap_register_callback(BlufiGapEventHandler);
     if (rc) {
         return rc;
     }
@@ -678,7 +933,26 @@ int Blufi::_get_softap_conn_num() {
     return 0;
 }
 
+esp_err_t Blufi::PrepareWifiScanHandler() {
+    if (!m_scan_event_instance) {
+        const auto ret = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
+                                                             &_wifi_scan_event_handler, this,
+                                                             &m_scan_event_instance);
+        if (ret != ESP_OK) {
+            ESP_LOGE(BLUFI_TAG, "注册 Wi-Fi 扫描事件处理器失败：%s", esp_err_to_name(ret));
+            return ret;
+        }
+    }
+    return ESP_OK;
+}
+
 bool Blufi::start_wifi_scan() {
+    if (!IsActive() || m_setup_mode_ == BleSetupMode::BIND_ONLY || m_connect_task_active_) {
+        return false;
+    }
+    // 仅绑定会话不会初始化 Wi-Fi，也不会注册 Wi-Fi 事件处理器。
+    if (PrepareWifiScanHandler() != ESP_OK)
+        return false;
     ESP_LOGI(BLUFI_TAG, "Starting dedicated WiFi scan");
 
     // Already running: caller can rely on the in-flight scan and await its done event.
@@ -690,8 +964,12 @@ bool Blufi::start_wifi_scan() {
     m_scan_in_progress = true;
 
     // Get current WiFi mode
-    wifi_mode_t current_mode;
+    wifi_mode_t current_mode = WIFI_MODE_NULL;
     esp_err_t err = esp_wifi_get_mode(&current_mode);
+    if (err != ESP_OK) {
+        m_scan_in_progress = false;
+        return false;
+    }
 
     if (current_mode == WIFI_MODE_AP) {
         // If in AP mode, temporarily switch to APSTA to allow scanning
@@ -709,12 +987,6 @@ bool Blufi::start_wifi_scan() {
             m_scan_in_progress = false;
             return false;
         }
-        // Register scan event handler
-        esp_event_handler_instance_t scan_event_instance;
-        esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                            &Blufi::_wifi_scan_event_handler, this,
-                                            &scan_event_instance);
-
         // Start scan
         err = esp_wifi_scan_start(NULL, false);
         if (err != ESP_OK) {
@@ -773,8 +1045,23 @@ void Blufi::_send_wifi_list() {
 void Blufi::_wifi_scan_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id,
                                      void* event_data) {
     Blufi* self = static_cast<Blufi*>(arg);
+    ++self->m_event_callbacks_active_;
+    struct CallbackGuard {
+        std::atomic<uint32_t>& count;
+        ~CallbackGuard() { --count; }
+    } callback_guard{self->m_event_callbacks_active_};
 
+    if (!self->IsActive() || self->m_setup_mode_ == BleSetupMode::BIND_ONLY) {
+        return;
+    }
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
+        if (!Board::GetInstance().AllowAutomaticSetup() &&
+            (!self->m_scan_should_save_ssid || !self->m_send_list_after_scan)) {
+            // 读取 AP 记录会消耗扫描结果。只有手机请求 Wi-Fi 列表时
+            // 才能读取；其他扫描结果继续留给 WifiStation。
+            self->m_scan_in_progress = false;
+            return;
+        }
         ESP_LOGI(BLUFI_TAG, "WiFi scan done");
 
         uint16_t ap_num = 0;
@@ -805,12 +1092,28 @@ void Blufi::_wifi_scan_event_handler(void* arg, esp_event_base_t event_base, int
 }
 
 void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* param) {
+    ++m_event_callbacks_active_;
+    struct CallbackGuard {
+        std::atomic<uint32_t>& count;
+        ~CallbackGuard() { --count; }
+    } callback_guard{m_event_callbacks_active_};
+    const auto callback_session_id = m_session_generation_.load();
+    if (!IsSessionActive(callback_session_id) && event != ESP_BLUFI_EVENT_DEINIT_FINISH)
+        return;
     switch (event) {
-        case ESP_BLUFI_EVENT_INIT_FINISH:
+        case ESP_BLUFI_EVENT_INIT_FINISH: {
             ESP_LOGI(BLUFI_TAG, "BLUFI init finish");
-            esp_ble_gap_set_device_name(BLUFI_DEVICE_NAME);
-            esp_blufi_adv_start();
+            const auto device_name = GetBlufiDeviceName();
+            esp_ble_gap_set_device_name(device_name.c_str());
+#ifdef CONFIG_BT_BLUEDROID_ENABLED
+            if (ConfigureBlufiIdentityScanResponse(m_setup_mode_.load()) != ESP_OK) {
+                StartBlufiAdvertising();
+            }
+#else
+            StartBlufiAdvertising();
+#endif
             break;
+        }
         case ESP_BLUFI_EVENT_DEINIT_FINISH:
             ESP_LOGI(BLUFI_TAG, "BLUFI deinit finish");
             break;
@@ -824,21 +1127,24 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
             ESP_LOGI(BLUFI_TAG, "BLUFI ble disconnect");
             m_ble_is_connected = false;
             _security_deinit();
-            if (!m_provisioned) {
-                esp_blufi_adv_start();
+            if (m_deinited) {
+                break;
+            }
+            if (!m_provisioned || !Board::GetInstance().AllowAutomaticSetup()) {
+                StartBlufiAdvertising();
             } else {
                 esp_blufi_adv_stop();
-                if (!m_deinited) {
-                    xTaskCreate(
-                        [](void* ctx) {
-                            static_cast<Blufi*>(ctx)->deinit();
-                            vTaskDelete(nullptr);
-                        },
-                        "blufi_deinit", 4096, this, 5, nullptr);
-                }
+                const auto session_id = m_session_generation_.load();
+                Application::GetInstance().Schedule([this, session_id]() {
+                    if (IsSessionActive(session_id))
+                        deinit();
+                });
             }
             break;
         case ESP_BLUFI_EVENT_SET_WIFI_OPMODE: {
+            if (m_setup_mode_ == BleSetupMode::BIND_ONLY) {
+                break;
+            }
             ESP_LOGI(BLUFI_TAG, "BLUFI Set WIFI opmode %d", param->wifi_mode.op_mode);
             auto& wifi_manager = WifiManager::GetInstance();
             if (!wifi_manager.IsInitialized() && !wifi_manager.Initialize()) {
@@ -864,12 +1170,31 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
             break;
         }
         case ESP_BLUFI_EVENT_REQ_CONNECT_TO_AP: {
+            if (m_setup_mode_ == BleSetupMode::BIND_ONLY || m_connect_task_active_.exchange(true)) {
+                break;
+            }
+            const auto session_id = m_session_generation_.load();
+            const auto setup_session_id = Application::GetInstance().GetSetupSessionId();
             ESP_LOGI(BLUFI_TAG, "BLUFI request wifi connect to AP via esp-wifi-connect");
-            std::string ssid(reinterpret_cast<const char*>(m_sta_config.sta.ssid));
-            std::string password(reinterpret_cast<const char*>(m_sta_config.sta.password));
+            std::string ssid(reinterpret_cast<const char*>(m_sta_config.sta.ssid),
+                             strnlen(reinterpret_cast<const char*>(m_sta_config.sta.ssid),
+                                     sizeof(m_sta_config.sta.ssid)));
+            std::string password(reinterpret_cast<const char*>(m_sta_config.sta.password),
+                                 strnlen(reinterpret_cast<const char*>(m_sta_config.sta.password),
+                                         sizeof(m_sta_config.sta.password)));
 
+            if (ssid.empty()) {
+                m_connect_task_active_ = false;
+                esp_blufi_send_error_info(ESP_BLUFI_DATA_FORMAT_ERROR);
+                break;
+            }
             SsidManager::GetInstance().AddSsid(ssid, password);
             m_scan_should_save_ssid = false;
+            m_send_list_after_scan = false;
+            if (m_scan_in_progress) {
+                esp_wifi_scan_stop();
+                m_scan_in_progress = false;
+            }
 
             m_sta_ssid_len = static_cast<int>(std::min(ssid.size(), sizeof(m_sta_ssid)));
             memcpy(m_sta_ssid, ssid.c_str(), m_sta_ssid_len);
@@ -892,26 +1217,55 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
 
             if (!wifi_manager.IsInitialized() && !wifi_manager.Initialize()) {
                 ESP_LOGE(BLUFI_TAG, "Failed to initialize WifiManager");
+                m_sta_is_connecting = false;
+                m_connect_task_active_ = false;
                 break;
             }
 
             vTaskDelay(pdMS_TO_TICKS(500));
 
+            // 已接收的凭据必须在配网窗口关闭后继续连接。
             wifi_manager.StartStation();
 
-            xTaskCreate(
+            if (!IsSessionActive(session_id)) {
+                m_sta_is_connecting = false;
+                m_connect_task_active_ = false;
+                break;
+            }
+
+            auto* context =
+                new (std::nothrow) ConnectTaskContext{this, session_id, setup_session_id, ssid};
+            if (!context) {
+                m_sta_is_connecting = false;
+                m_connect_task_active_ = false;
+                esp_blufi_send_error_info(ESP_BLUFI_WIFI_SCAN_FAIL);
+                break;
+            }
+            const BaseType_t task_created = xTaskCreate(
                 [](void* ctx) {
-                    auto* self = static_cast<Blufi*>(ctx);
+                    auto* context = static_cast<ConnectTaskContext*>(ctx);
+                    auto* self = context->self;
+                    const auto session_id = context->session_id;
+                    const auto setup_session_id = context->setup_session_id;
+                    const auto requested_ssid = std::move(context->requested_ssid);
+                    delete context;
                     auto& wifi = WifiManager::GetInstance();
-                    constexpr int kConnectTimeoutMs = 10000;
+                    constexpr int kConnectTimeoutMs = 45000;
                     constexpr TickType_t kDelayTick = pdMS_TO_TICKS(200);
                     int waited_ms = 0;
 
-                    while (waited_ms < kConnectTimeoutMs && !wifi.IsConnected()) {
+                    while (waited_ms < kConnectTimeoutMs && !wifi.IsConnected() &&
+                           self->IsSessionActive(session_id)) {
                         vTaskDelay(kDelayTick);
                         waited_ms += 200;
                     }
 
+                    if (!self->IsSessionActive(session_id)) {
+                        self->m_sta_is_connecting = false;
+                        self->m_connect_task_active_ = false;
+                        vTaskDelete(nullptr);
+                        return;
+                    }
                     wifi_mode_t mode = GetWifiModeWithFallback(wifi);
                     const int softap_conn_num = _get_softap_conn_num();
 
@@ -942,8 +1296,30 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
                                                         softap_conn_num, &info);
                         ESP_LOGI(BLUFI_TAG, "connected to WiFi");
 
-                        if (self->m_ble_is_connected) {
-                            esp_blufi_disconnect();
+                        // 只有本次凭据提交后的成功连接才构成配网完成；
+                        // 普通重连不触发。云端仍需确认绑定，旧会话不能影响新会话。
+                        // Station 可能选择其他已保存的热点，不能当作新凭据成功。
+                        if (setup_session_id != 0 && current_ssid == requested_ssid) {
+                            Application::GetInstance().Schedule(
+                                [self, session_id, setup_session_id]() {
+                                    if (self->IsSessionActive(session_id)) {
+                                        Application::GetInstance().NotifyWifiProvisioned(
+                                            setup_session_id);
+                                    }
+                                });
+                        }
+
+                        if (Board::GetInstance().AllowAutomaticSetup()) {
+                            // 先让成功报告发送给旧版客户端。
+                            vTaskDelay(pdMS_TO_TICKS(300));
+                            Application::GetInstance().Schedule([self, session_id]() {
+                                if (!self->IsSessionActive(session_id))
+                                    return;
+                                if (self->m_ble_is_connected)
+                                    esp_blufi_disconnect();
+                                else
+                                    self->deinit();
+                            });
                         }
                     } else {
                         self->m_sta_is_connecting = false;
@@ -957,12 +1333,22 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
                                                         softap_conn_num, &info);
                         ESP_LOGE(BLUFI_TAG, "Failed to connect to WiFi via esp-wifi-connect");
                     }
+                    self->m_connect_task_active_ = false;
                     vTaskDelete(nullptr);
                 },
-                "blufi_wifi_conn", 4096, this, 5, nullptr);
+                "blufi_wifi_conn", 4096, context, 5, nullptr);
+            if (task_created != pdPASS) {
+                delete context;
+                m_sta_is_connecting = false;
+                m_connect_task_active_ = false;
+                esp_blufi_send_error_info(ESP_BLUFI_WIFI_SCAN_FAIL);
+            }
             break;
         }
         case ESP_BLUFI_EVENT_REQ_DISCONNECT_FROM_AP:
+            if (m_setup_mode_ == BleSetupMode::BIND_ONLY) {
+                break;
+            }
             ESP_LOGI(BLUFI_TAG, "BLUFI request wifi disconnect from AP");
             if (WifiManager::GetInstance().IsInitialized()) {
                 WifiManager::GetInstance().StopStation();
@@ -972,6 +1358,14 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
             m_sta_got_ip = false;
             break;
         case ESP_BLUFI_EVENT_GET_WIFI_STATUS: {
+            if (m_setup_mode_ == BleSetupMode::BIND_ONLY &&
+                !WifiManager::GetInstance().IsInitialized()) {
+                // 蜂窝网络绑定没有可供查询的 WiFi 站点。
+                esp_blufi_send_wifi_conn_report(WIFI_MODE_NULL, ESP_BLUFI_STA_CONN_FAIL, 0,
+                                                nullptr);
+                break;
+            }
+
             auto& wifi = WifiManager::GetInstance();
             wifi_mode_t mode = GetWifiModeWithFallback(wifi);
             const int softap_conn_num = _get_softap_conn_num();
@@ -1010,18 +1404,34 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
             ESP_LOGI(BLUFI_TAG, "Recv STA BSSID");
             break;
         case ESP_BLUFI_EVENT_RECV_STA_SSID:
-            strncpy((char*)m_sta_config.sta.ssid, (char*)param->sta_ssid.ssid,
-                    param->sta_ssid.ssid_len);
-            m_sta_config.sta.ssid[param->sta_ssid.ssid_len] = '\0';
-            ESP_LOGI(BLUFI_TAG, "Recv STA SSID: %s", m_sta_config.sta.ssid);
+            if (m_setup_mode_ == BleSetupMode::BIND_ONLY)
+                break;
+            if (param->sta_ssid.ssid_len <= 0 ||
+                param->sta_ssid.ssid_len > sizeof(m_sta_config.sta.ssid)) {
+                esp_blufi_send_error_info(ESP_BLUFI_DATA_FORMAT_ERROR);
+                break;
+            }
+            memset(m_sta_config.sta.ssid, 0, sizeof(m_sta_config.sta.ssid));
+            memcpy(m_sta_config.sta.ssid, param->sta_ssid.ssid, param->sta_ssid.ssid_len);
+            ESP_LOGI(BLUFI_TAG, "已接收 Wi-Fi 名称");
             break;
         case ESP_BLUFI_EVENT_RECV_STA_PASSWD:
-            strncpy((char*)m_sta_config.sta.password, (char*)param->sta_passwd.passwd,
-                    param->sta_passwd.passwd_len);
-            m_sta_config.sta.password[param->sta_passwd.passwd_len] = '\0';
-            ESP_LOGI(BLUFI_TAG, "Recv STA PASSWORD : %s", m_sta_config.sta.password);
+            if (m_setup_mode_ == BleSetupMode::BIND_ONLY)
+                break;
+            if (param->sta_passwd.passwd_len > sizeof(m_sta_config.sta.password)) {
+                esp_blufi_send_error_info(ESP_BLUFI_DATA_FORMAT_ERROR);
+                break;
+            }
+            memset(m_sta_config.sta.password, 0, sizeof(m_sta_config.sta.password));
+            memcpy(m_sta_config.sta.password, param->sta_passwd.passwd,
+                   param->sta_passwd.passwd_len);
+            ESP_LOGI(BLUFI_TAG, "已接收 Wi-Fi 连接凭据");
             break;
         case ESP_BLUFI_EVENT_GET_WIFI_LIST: {
+            if (m_setup_mode_ == BleSetupMode::BIND_ONLY) {
+                esp_blufi_send_error_info(ESP_BLUFI_WIFI_SCAN_FAIL);
+                break;
+            }
             ESP_LOGI(BLUFI_TAG, "BLUFI get wifi list");
             // Case 1: a scan is already in flight (init scan or refresh scan started by
             // the previous _send_wifi_list()). Defer the response to its done handler

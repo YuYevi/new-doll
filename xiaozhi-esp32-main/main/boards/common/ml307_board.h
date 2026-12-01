@@ -1,14 +1,17 @@
 #ifndef ML307_BOARD_H
 #define ML307_BOARD_H
 
-#include <memory>
 #include <at_modem.h>
+#include <atomic>
+#include <memory>
 #include "board.h"
-
 
 class Ml307Board : public Board {
 protected:
     std::unique_ptr<AtModem> modem_;
+    std::atomic_bool network_stop_requested_{false};
+    std::atomic_bool network_started_{false};
+    bool RetryDelay(int milliseconds);
     gpio_num_t tx_pin_;
     gpio_num_t rx_pin_;
     gpio_num_t dtr_pin_;
@@ -27,6 +30,7 @@ public:
     Ml307Board(gpio_num_t tx_pin, gpio_num_t rx_pin, gpio_num_t dtr_pin = GPIO_NUM_NC);
     virtual std::string GetBoardType() override;
     virtual void StartNetwork() override;
+    void RequestNetworkStop() { network_stop_requested_ = true; }
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) override;
     virtual NetworkInterface* GetNetwork() override;
     virtual const char* GetNetworkStateIcon() override;

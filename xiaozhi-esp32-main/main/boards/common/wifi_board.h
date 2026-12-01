@@ -1,12 +1,15 @@
 #ifndef WIFI_BOARD_H
 #define WIFI_BOARD_H
 
-#include "board.h"
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
-#include <esp_timer.h>
+#include <atomic>
+#include "board.h"
 
 class WifiBoard : public Board {
+    std::atomic_bool ble_bind_mode_active_{false};
+
 protected:
     esp_timer_handle_t connect_timer_ = nullptr;
     bool in_config_mode_ = false;
@@ -37,6 +40,12 @@ protected:
     static void OnWifiConnectTimeout(void* arg);
 
 public:
+    bool EnterBleBindMode(BleSetupMode setup_mode = BleSetupMode::BIND_ONLY) override;
+    void ExitBleBindMode() override;
+    bool IsBleBindModeActive() const override;
+
+    void PrepareNetworkForSleep();
+
     WifiBoard();
     virtual ~WifiBoard();
     
