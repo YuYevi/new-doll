@@ -20,7 +20,7 @@
 #define ANIMATION_MAX_COUNT 14
 #define ANIMATION_FRAME_INTERVAL_MS 40
 
-// 这是 scripts/pack_dual_eye_assets.py 写入闪存的表结构格式。
+// 双眼动画文件的表结构格式。
 #pragma pack(push, 1)
 struct AnimationFileHeader {
     char magic[8];
@@ -41,8 +41,8 @@ struct AnimationFileEntry {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(AnimationFileHeader) == 20, "Unexpected animation header layout");
-static_assert(sizeof(AnimationFileEntry) == 32, "Unexpected animation table layout");
+static_assert(sizeof(AnimationFileHeader) == 20, "动画文件头布局不符合预期");
+static_assert(sizeof(AnimationFileEntry) == 32, "动画索引布局不符合预期");
 
 static uint32_t ReadU32(const uint8_t* data) {
     uint32_t value = 0;
@@ -80,7 +80,7 @@ DualEyeDisplay::DualEyeDisplay(esp_lcd_panel_io_handle_t left_io,
     if (frame_ == nullptr || left_state_ == nullptr || right_state_ == nullptr ||
         decode_buffer_ == nullptr || decompressor_ == nullptr || mutex_ == nullptr ||
         flush_done_ == nullptr || left_panel_ == nullptr || right_panel_ == nullptr) {
-        ESP_LOGE(TAG, "Failed to allocate animation buffers");
+        ESP_LOGE(TAG, "分配动画缓冲区失败");
         return;
     }
     memset(left_state_, 0, EYE_BYTES);
@@ -91,37 +91,37 @@ DualEyeDisplay::DualEyeDisplay(esp_lcd_panel_io_handle_t left_io,
     };
     if (esp_lcd_panel_io_register_event_callbacks(left_io, &cbs, this) != ESP_OK ||
         esp_lcd_panel_io_register_event_callbacks(right_io, &cbs, this) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to register eye transfer callbacks; screens stay off");
+        ESP_LOGE(TAG, "注册双眼传输回调失败，屏幕保持关闭");
         return;
     }
 
     // 控制器 RAM 的上电内容不确定。即使资源分区过旧或缺失，
     // 导致动画无法加载，也要清空双眼屏幕。
     if (!DrawFrame(left_state_, left_panel_) || !DrawFrame(right_state_, right_panel_)) {
-        ESP_LOGE(TAG, "Failed to clear both eyes; screens stay off");
+        ESP_LOGE(TAG, "清空双眼画面失败，屏幕保持关闭");
         return;
     }
-    ESP_LOGI(TAG, "Both eye GRAM cleared with display off (DMA complete)");
+    ESP_LOGI(TAG, "双眼显示关闭，显存已清空，DMA 传输完成");
     if (!LoadAnimations()) {
-        ESP_LOGE(TAG, "Failed to load dual-eye animations; flash the board's assets partition");
+        ESP_LOGE(TAG, "加载双眼动画失败，请烧录本板型资源分区");
         return;
     }
     const bool has_power_on = FindAnimation("power_on") != nullptr;
     playback_mode_ = has_power_on ? PlaybackMode::kPowerOn : PlaybackMode::kNormal;
     power_on_pending_ = has_power_on;
     if (!SelectAnimation(has_power_on ? "power_on" : "calm")) {
-        ESP_LOGE(TAG, "Failed to load dual-eye animations; flash the board's assets partition");
+        ESP_LOGE(TAG, "加载双眼首帧失败，请检查本板型资源分区");
         return;
     }
 
     if (xTaskCreate(AnimationTaskEntry, "dual_eye_anim", 4096, this, 4, &animation_task_) !=
         pdPASS) {
-        ESP_LOGE(TAG, "Failed to create animation task");
+        ESP_LOGE(TAG, "创建双眼动画任务失败");
         animation_task_ = nullptr;
         return;
     }
     ready_ = true;
-    ESP_LOGI(TAG, "Startup ready: both first frames transferred (DMA complete)");
+    ESP_LOGI(TAG, "双眼动画已就绪，首帧 DMA 传输完成");
 }
 
 DualEyeDisplay::~DualEyeDisplay() {
@@ -198,11 +198,11 @@ bool DualEyeDisplay::LoadAnimations() {
     void* data = nullptr;
     size_t size = 0;
     if (!Assets::GetInstance().GetAssetData("dual_eye.anim", data, size)) {
-        ESP_LOGE(TAG, "dual_eye.anim is missing from the assets partition");
+        ESP_LOGE(TAG, "资源分区缺少 dual_eye.anim");
         return false;
     }
     if (size < sizeof(AnimationFileHeader)) {
-        ESP_LOGE(TAG, "dual_eye.anim is truncated");
+        ESP_LOGE(TAG, "dual_eye.anim 文件不完整");
         return false;
     }
 
@@ -212,13 +212,13 @@ bool DualEyeDisplay::LoadAnimations() {
     if (memcmp(header.magic, ANIMATION_MAGIC, sizeof(header.magic)) != 0 ||
         header.version != ANIMATION_VERSION || header.count == 0 ||
         header.count > ANIMATION_MAX_COUNT || header.table_offset != sizeof(header)) {
-        ESP_LOGE(TAG, "Invalid dual-eye animation header");
+        ESP_LOGE(TAG, "双眼动画文件头无效");
         return false;
     }
-    const size_t table_end = header.table_offset +
-                             static_cast<size_t>(header.count) * sizeof(AnimationFileEntry);
+    const size_t table_end =
+        header.table_offset + static_cast<size_t>(header.count) * sizeof(AnimationFileEntry);
     if (table_end > size || header.data_offset < table_end || header.data_offset > size) {
-        ESP_LOGE(TAG, "Invalid dual-eye animation table");
+        ESP_LOGE(TAG, "双眼动画索引无效");
         return false;
     }
 
@@ -249,7 +249,7 @@ bool DualEyeDisplay::LoadAnimations() {
         if (entry.frame_count == 0 || entry.fps == 0 ||
             !valid_stream(entry.left_offset, entry.left_size, entry.frame_count) ||
             !valid_stream(entry.right_offset, entry.right_size, entry.frame_count)) {
-            ESP_LOGE(TAG, "Invalid animation entry %u", static_cast<unsigned>(i));
+            ESP_LOGE(TAG, "动画索引项 %u 无效", static_cast<unsigned>(i));
             return false;
         }
         memcpy(animations_[i].name, entry.name, sizeof(entry.name));
@@ -290,14 +290,14 @@ bool DualEyeDisplay::StartAnimation(const char* name, PlaybackMode mode, bool re
     memset(right_state_, 0, EYE_BYTES);
     current_emotion_ = next->name;
     if (changed) {
-        ESP_LOGI(TAG, "Animation switched: %s", current_emotion_);
+        ESP_LOGI(TAG, "切换动画：%s", current_emotion_);
     }
     return true;
 }
 
 bool DualEyeDisplay::SelectAnimation(const char* emotion) {
     const char* mapped = FindAnimation(emotion) != nullptr ? emotion : MapEmotion(emotion);
-    const char* previous = current_emotion_ != nullptr ? current_emotion_ : "(none)";
+    const char* previous = current_emotion_ != nullptr ? current_emotion_ : "无";
     for (size_t i = 0; i < animation_count_; ++i) {
         if (strcmp(animations_[i].name, mapped) == 0) {
             animation_ = &animations_[i];
@@ -310,7 +310,7 @@ bool DualEyeDisplay::SelectAnimation(const char* emotion) {
             }
             animation_frame_ = 1;
             current_emotion_ = animation_->name;
-            ESP_LOGI(TAG, "Animation switched: %s -> %s", previous, current_emotion_);
+            ESP_LOGI(TAG, "切换动画：%s -> %s", previous, current_emotion_);
             return true;
         }
     }
@@ -347,8 +347,7 @@ bool DualEyeDisplay::RenderEyeFrame(const uint8_t* stream, size_t stream_size,
         }
         if (i == frame_index) {
             if (!DecompressFrame(cursor, compressed_size, decode_buffer_)) {
-                ESP_LOGE(TAG, "Failed to decompress animation frame %u",
-                         static_cast<unsigned>(frame_index));
+                ESP_LOGE(TAG, "解压动画帧 %u 失败", static_cast<unsigned>(frame_index));
                 return false;
             }
             for (size_t byte = 0; byte < EYE_BYTES; ++byte) {
@@ -369,7 +368,7 @@ bool DualEyeDisplay::DrawFrame(const uint8_t* state, esp_lcd_panel_handle_t pane
     // 必须确认传输完成后，才能替换任何像素数据。
     if (flush_pending_) {
         if (!WaitFlush()) {
-            ESP_LOGW(TAG, "Previous eye flush is still pending");
+            ESP_LOGW(TAG, "上一帧双眼传输尚未完成");
             return false;
         }
         flush_pending_ = false;
@@ -382,12 +381,12 @@ bool DualEyeDisplay::DrawFrame(const uint8_t* state, esp_lcd_panel_handle_t pane
     const auto error =
         esp_lcd_panel_draw_bitmap(panel, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, frame_);
     if (error != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to draw eye frame: %s", esp_err_to_name(error));
+        ESP_LOGE(TAG, "绘制眼屏画面失败：%s", esp_err_to_name(error));
         return false;
     }
     flush_pending_ = true;
     if (!WaitFlush()) {
-        ESP_LOGW(TAG, "Eye flush timeout");
+        ESP_LOGW(TAG, "眼屏传输超时");
         return false;
     }
     flush_pending_ = false;
@@ -458,7 +457,7 @@ void DualEyeDisplay::AnimationTask() {
                     }
                 } else {
                     // 解码或传输失败后，不要重试 XOR 差分帧。
-                    ESP_LOGE(TAG, "Stopping animation after a failed frame");
+                    ESP_LOGE(TAG, "动画帧处理失败，停止播放");
                     animation_ = nullptr;
                     current_emotion_ = nullptr;
                 }
@@ -565,12 +564,13 @@ void DualEyeDisplay::SetNormalEmotion(const char* emotion) {
     requested_emotion_[sizeof(requested_emotion_) - 1] = '\0';
 }
 
-void DualEyeDisplay::SetEmotion(const char* emotion) {
+bool DualEyeDisplay::SetEmotion(const char* emotion) {
     if (!Lock()) {
-        return;
+        return false;
     }
     SetNormalEmotion(emotion);
     Unlock();
+    return ready_;
 }
 
 void DualEyeDisplay::SetSetupMode(bool active, bool is_wifi) {
@@ -630,20 +630,20 @@ void DualEyeDisplay::UpdateStatusBar(bool update_all) {
     Unlock();
 }
 
-void DualEyeDisplay::SetStatus(const char* status) { ESP_LOGD(TAG, "SetStatus: %s", status); }
+void DualEyeDisplay::SetStatus(const char* status) { ESP_LOGD(TAG, "状态：%s", status); }
 
 void DualEyeDisplay::SetChatMessage(const char* role, const char* content) {
-    ESP_LOGD(TAG, "Chat %s: %s", role, content);
+    ESP_LOGD(TAG, "对话 %s：%s", role, content);
 }
 
 void DualEyeDisplay::ShowNotification(const char* notification, int duration_ms) {
-    ESP_LOGD(TAG, "Notify (%d ms): %s", duration_ms, notification);
+    ESP_LOGD(TAG, "通知（%d 毫秒）：%s", duration_ms, notification);
 }
 
 bool DualEyeDisplay::SetScreenEnabled(bool enabled) {
     DisplayLockGuard lock(this);
     if (enabled && !ready_) {
-        ESP_LOGE(TAG, "Refusing to enable screens before startup frames are ready");
+        ESP_LOGE(TAG, "首帧尚未就绪，屏幕保持关闭");
         return false;
     }
     if (left_panel_ == nullptr || right_panel_ == nullptr) {
@@ -656,16 +656,15 @@ bool DualEyeDisplay::SetScreenEnabled(bool enabled) {
     if (left_error != ESP_OK || right_error != ESP_OK) {
         esp_lcd_panel_disp_on_off(left_panel_, false);
         esp_lcd_panel_disp_on_off(right_panel_, false);
-        ESP_LOGE(TAG, "Failed to %s eyes: left=%s right=%s; screens stay off",
-                 enabled ? "enable" : "disable", esp_err_to_name(left_error),
-                 esp_err_to_name(right_error));
+        ESP_LOGE(TAG, "%s双眼屏失败：左眼=%s，右眼=%s；屏幕保持关闭", enabled ? "开启" : "关闭",
+                 esp_err_to_name(left_error), esp_err_to_name(right_error));
         return false;
     }
     if (enabled) {
         // 先让控制器扫描一帧完整有效的画面，再点亮背光。
         vTaskDelay(pdMS_TO_TICKS(ANIMATION_FRAME_INTERVAL_MS));
         screen_enabled_ = true;
-        ESP_LOGI(TAG, "Both eye displays on after completed startup frames");
+        ESP_LOGI(TAG, "双眼首帧已完成，显示已开启");
     }
     return true;
 }

@@ -1,4 +1,3 @@
-#include <esp_lvgl_port.h>
 #include <esp_sleep.h>
 #include "application.h"
 #include "assets/lang_config.h"
@@ -6,9 +5,9 @@
 #include "codecs/box_audio_codec.h"
 #include "codecs/es8311_audio_codec.h"
 #include "common/board_power.h"
+#include "common/dual_eye_display.h"
 #include "common/lsm6ds3tr_c.h"
 #include "config.h"
-#include "display/lcd_display.h"
 #include "dual_network_board.h"
 #include "led/gpio_led.h"
 #include "mcp_server.h"
@@ -27,16 +26,11 @@
 #include <esp_adc/adc_cali_scheme.h>
 #include <esp_io_expander_tca9554.h>
 #include <esp_timer.h>
-#include <esp_rom_gpio.h>
-#include <soc/spi_periph.h>
 
 #define TAG "AiDualEyedDoll"
 #define BATTERY_READ_INTERVAL_MS (10 * 1000)  // 10 秒
 
 #define AUDIO_INPUT_REFERENCE true
-
-LV_FONT_DECLARE(font_puhui_20_4);
-LV_FONT_DECLARE(font_awesome_20_4);
 
 // BOE 0.9 英寸 ST7735S 电源、帧率、VCOM 和伽马设置。
 struct PanelInitCmd {
@@ -74,8 +68,7 @@ private:
     std::atomic_bool shutting_down_{false};
     bool power_button_released_ = false;
     bool power_press_accepted_ = false;
-    esp_lcd_panel_handle_t lcd_panel_ = nullptr;
-    LcdDisplay *display_;
+    DualEyeDisplay* display_ = nullptr;
     i2c_master_bus_handle_t codec_i2c_bus_;
     adc_oneshot_unit_handle_t adc1_handle_;
     adc_cali_handle_t adc1_cali_handle_;
@@ -199,12 +192,7 @@ private:
                                 vTaskDelay(pdMS_TO_TICKS(550));
                                 self->GetAudioCodec()->EnableInput(false);
                                 self->GetAudioCodec()->EnableOutput(false);
-                                ESP_ERROR_CHECK(lvgl_port_stop());
-                                {
-                                    DisplayLockGuard lock(self->display_);
-                                    ESP_ERROR_CHECK(
-                                        esp_lcd_panel_disp_on_off(self->lcd_panel_, false));
-                                }
+                                self->display_->SetScreenEnabled(false);
                                 ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0));
                                 ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0));
                                 self->ConfigureWakeAndPowerOff();
@@ -270,56 +258,53 @@ private:
         });
     }
 
-    void InitializeSt7789Display()
-    {
-        esp_lcd_panel_io_handle_t panel_io = nullptr;
-        esp_lcd_panel_handle_t panel = nullptr;
-        // 液晶屏控制IO初始化
-        ESP_LOGD(TAG, "Install panel IO");
+    void CreateEyePanel(gpio_num_t cs_pin, esp_lcd_panel_io_handle_t* panel_io,
+                        esp_lcd_panel_handle_t* panel) {
         esp_lcd_panel_io_spi_config_t io_config = {};
-        io_config.cs_gpio_num = DISPLAY_SPI_CS_PIN;
+        io_config.cs_gpio_num = cs_pin;
         io_config.dc_gpio_num = DISPLAY_DC_PIN;
         io_config.spi_mode = 0;
         io_config.pclk_hz = DISPLAY_SPI_CLOCK_HZ;
         io_config.trans_queue_depth = 10;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io));
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, panel_io));
 
-        // 两个 LCD 同步接收命令和像素，显示当前工程的同一界面。
-        ESP_ERROR_CHECK(gpio_reset_pin(DISPLAY_SPI_CS2_PIN));
-        ESP_ERROR_CHECK(gpio_set_direction(DISPLAY_SPI_CS2_PIN, GPIO_MODE_OUTPUT));
-        esp_rom_gpio_connect_out_signal(DISPLAY_SPI_CS2_PIN,
-                                        spi_periph_signal[SPI3_HOST].spics_out[0], false, false);
+        // 使用 ST7789 兼容驱动初始化 ST7735S。
+        esp_lcd_panel_dev_config_t panel_config = {};
+        panel_config.reset_gpio_num = GPIO_NUM_NC;
+        panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR;
+        panel_config.bits_per_pixel = DISPLAY_BITS_PER_PIXEL;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(*panel_io, &panel_config, panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_init(*panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(*panel, false));
+        for (const auto& item : kBoePanelInit) {
+            ESP_ERROR_CHECK(
+                esp_lcd_panel_io_tx_param(*panel_io, item.cmd, item.data, item.data_bytes));
+        }
+        ESP_ERROR_CHECK(esp_lcd_panel_set_gap(*panel, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y));
+        ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(*panel, DISPLAY_SWAP_XY));
+        ESP_ERROR_CHECK(esp_lcd_panel_mirror(*panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
+        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(*panel, DISPLAY_INVERT_COLOR));
+    }
 
-        // 两个 LCD 共用一次硬件复位。
+    void InitializeEyes() {
+        // 共用复位前先拉高两个片选，之后左右眼使用独立的 SPI 设备。
+        for (const auto cs_pin : {DISPLAY_SPI_CS_PIN, DISPLAY_SPI_CS2_PIN}) {
+            ESP_ERROR_CHECK(gpio_set_level(cs_pin, 1));
+            ESP_ERROR_CHECK(gpio_set_direction(cs_pin, GPIO_MODE_OUTPUT));
+        }
         ESP_ERROR_CHECK(gpio_set_level(DISPLAY_RES, 0));
         ESP_ERROR_CHECK(gpio_set_direction(DISPLAY_RES, GPIO_MODE_OUTPUT));
         vTaskDelay(pdMS_TO_TICKS(50));
         ESP_ERROR_CHECK(gpio_set_level(DISPLAY_RES, 1));
         vTaskDelay(pdMS_TO_TICKS(120));
 
-        // 使用 ST7789 兼容驱动初始化 ST7735S。
-        ESP_LOGD(TAG, "Install LCD driver");
-        esp_lcd_panel_dev_config_t panel_config = {};
-        panel_config.reset_gpio_num = GPIO_NUM_NC;
-        panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR;
-        panel_config.bits_per_pixel = DISPLAY_BITS_PER_PIXEL;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
-        lcd_panel_ = panel;
-        ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, false));
-        for (const auto& item : kBoePanelInit) {
-            ESP_ERROR_CHECK(
-                esp_lcd_panel_io_tx_param(panel_io, item.cmd, item.data, item.data_bytes));
-        }
-        ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y));
-        ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
-        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
-        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR));
-
-        display_ = new SpiLcdDisplay(panel_io, panel,
-                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, 0, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        esp_lcd_panel_io_handle_t left_io = nullptr, right_io = nullptr;
+        esp_lcd_panel_handle_t left_panel = nullptr, right_panel = nullptr;
+        CreateEyePanel(DISPLAY_SPI_CS_PIN, &left_io, &left_panel);
+        CreateEyePanel(DISPLAY_SPI_CS2_PIN, &right_io, &right_panel);
+        display_ = new DualEyeDisplay(left_io, left_panel, right_io, right_panel);
     }
 
     void PollTouches() {
@@ -508,7 +493,7 @@ public:
         vTaskDelay(pdMS_TO_TICKS(100));
         InitializeCodecI2c();
         InitializeSpi();
-        InitializeSt7789Display();
+        InitializeEyes();
         InitializeInputs();
         InitializeButtons();
         InitializeBatteryAdc();
@@ -520,7 +505,10 @@ public:
         imu_ = std::make_unique<Lsm6ds3trC>(i2c_bus_, [](void*) { return true; }, nullptr);
         imu_->Start();
 
-        GetBacklight()->RestoreBrightness();
+        if (display_->SetScreenEnabled(true))
+            GetBacklight()->RestoreBrightness();
+        else
+            ESP_LOGE(TAG, "双眼动画尚未就绪，保持背光关闭");
     }
 
     ~AiDualEyedDollBoard() {
@@ -555,6 +543,7 @@ public:
     void OnSetupModeChanged(bool active, BleSetupMode mode) override {
         if (!display_ || shutting_down_)
             return;
+        display_->SetSetupMode(active, mode == BleSetupMode::WIFI_PROVISION_AND_BIND);
         if (active) {
             display_->ShowNotification(
                 mode == BleSetupMode::WIFI_PROVISION_AND_BIND ? "蓝牙配网与绑定" : "蓝牙绑定",

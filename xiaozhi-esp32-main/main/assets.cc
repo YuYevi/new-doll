@@ -66,7 +66,7 @@ void Assets::UnApplyPartition() {
 }
 
 void Assets::UseBuiltInTextFontCapability() {
-#if HAVE_LVGL
+#if HAVE_LVGL && TEXT_FONT_SIZE > 0
     text_font_capability_ = {
         .glyph_push = true,
         .bundle = NOTO_FONT_BUNDLE_ID,
@@ -75,8 +75,7 @@ void Assets::UseBuiltInTextFontCapability() {
         .bpp = TEXT_FONT_BPP,
     };
 #else
-    // Emote does not consume pushed glyphs; advertising charset=basic makes
-    // the server embed a bitmap for every CJK character and inflates MQTT.
+    // 无文字界面的播放器不接收字形推送，避免服务器发送无用的文字位图。
     text_font_capability_ = {};
 #endif
 }

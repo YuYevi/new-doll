@@ -28,7 +28,7 @@ public:
                    esp_lcd_panel_io_handle_t right_io, esp_lcd_panel_handle_t right_panel);
     ~DualEyeDisplay() override;
 
-    void SetEmotion(const char* emotion) override;
+    bool SetEmotion(const char* emotion) override;
     void SetSetupMode(bool active, bool is_wifi);
     bool ShowReaction(const char* emotion);
     void NotifyLowBattery();
