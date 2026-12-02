@@ -539,6 +539,19 @@ private:
     }
 
 public:
+    std::string GetSystemInfoJson() override {
+        std::string json = DualNetworkBoard::GetSystemInfoJson();
+        if (json.find("\"role\"") != std::string::npos) {
+            return json;
+        }
+        const auto pos = json.rfind('}');
+        if (pos == std::string::npos) {
+            return json;
+        }
+        json.insert(pos, std::string(",\"role\":\"") + DEVICE_ROLE_NAME + "\"");
+        return json;
+    }
+
     AiDualEyedDollBoard()
         : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE) {
         ESP_LOGI(TAG, "Initializing AiDualEyedDoll Board");

@@ -4,6 +4,9 @@
 
 #include <driver/gpio.h>
 
+// 出厂角色编码
+#define DEVICE_ROLE_NAME "mibaowa"
+
 // 默认网络：1 = 4G（ML307），0 = Wi-Fi；NVS 已保存的网络选择优先。
 #define DEFAULT_NETWORK_TYPE 1
 
