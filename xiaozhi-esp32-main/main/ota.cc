@@ -72,7 +72,11 @@ std::string Ota::GetCheckVersionUrl() {
 std::unique_ptr<Http> Ota::SetupHttp() {
     auto& board = Board::GetInstance();
     auto network = board.GetNetwork();
+    if (!network)
+        return nullptr;
     auto http = network->CreateHttp(0);
+    if (!http)
+        return nullptr;
     auto user_agent = SystemInfo::GetUserAgent();
     http->SetHeader("Activation-Version", has_serial_number_ ? "2" : "1");
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
@@ -86,6 +90,36 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     http->SetHeader("Content-Type", "application/json");
 
     return http;
+}
+
+bool Ota::SaveMqttControlConfig(const cJSON* config) {
+    if (!cJSON_IsObject(config))
+        return false;
+    const auto* endpoint = cJSON_GetObjectItemCaseSensitive(config, "endpoint");
+    const auto* auth_url = cJSON_GetObjectItemCaseSensitive(config, "auth_url");
+    if (!cJSON_IsString(endpoint) || !endpoint->valuestring || !endpoint->valuestring[0] ||
+        strlen(endpoint->valuestring) > 256 || !cJSON_IsString(auth_url) ||
+        !auth_url->valuestring || !wifi_config::IsValidOtaUrl(auth_url->valuestring))
+        return false;
+    // 仅将已知字段写入 NVS，避免服务器下发的字段名超过 NVS 的 15 字节限制。
+    for (const auto* key : {"client_id", "username"}) {
+        const auto* item = cJSON_GetObjectItemCaseSensitive(config, key);
+        if (item &&
+            (!cJSON_IsString(item) || !item->valuestring || strlen(item->valuestring) > 256))
+            return false;
+    }
+    const auto* keepalive = cJSON_GetObjectItemCaseSensitive(config, "keepalive");
+    if (keepalive && !cJSON_IsNumber(keepalive))
+        return false;
+    Settings settings("mqtt_ctrl", true);
+    for (const auto* key : {"endpoint", "auth_url", "client_id", "username"}) {
+        const auto* item = cJSON_GetObjectItemCaseSensitive(config, key);
+        const std::string value = item ? item->valuestring : "";
+        if (settings.GetString(key) != value)
+            settings.SetString(key, value);
+    }
+    settings.SetInt("keepalive", keepalive ? std::clamp(keepalive->valueint, 60, 65535) : 120);
+    return true;
 }
 
 // Device-facing OTA contract: docs/ota.md.
@@ -104,6 +138,8 @@ NetworkResult<> Ota::CheckVersion(bool activation_only) {
     }
 
     auto http = SetupHttp();
+    if (!http)
+        return std::unexpected(NetworkError::NotInitialized());
 
     std::string data = board.GetSystemInfoJson();
     const auto root_start = data.find_first_not_of(" \r\n\t");
@@ -150,7 +186,8 @@ NetworkResult<> Ota::CheckVersion(bool activation_only) {
     // If it is, set has_new_version_ to true and store the new version and URL
     
     cJSON *root = cJSON_Parse(data.c_str());
-    if (root == NULL) {
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
         ESP_LOGE(TAG, "Failed to parse JSON response");
         return std::unexpected(NetworkError::ProtocolError());
     }
@@ -204,6 +241,9 @@ NetworkResult<> Ota::CheckVersion(bool activation_only) {
     } else {
         ESP_LOGI(TAG, "No mqtt section found !");
     }
+
+    has_mqtt_control_config_ = !(has_activation_code_ || has_activation_challenge_) &&
+                               SaveMqttControlConfig(cJSON_GetObjectItem(root, "mqtt_control"));
 
     has_websocket_config_ = false;
     cJSON *websocket = cJSON_GetObjectItem(root, "websocket");

@@ -29,6 +29,54 @@
 
 当前工程使用 ESP-IDF 6.0.2 的 PSA Crypto BluFi 安全协议，手机端须支持 `ffdhe3072`、`SHA-256` 和 `AES-CTR`；使用旧版 BluFi 加密流程的客户端需同步适配。
 
+## OTA 与 MQTT 控制
+
+默认 OTA 地址与 `twin-eye` 一致，为 `https://www.xinyhx.com/apimmxy/device/ota/`。构建配置和 Kconfig 默认值均使用该地址。
+
+绑定／激活成功后，从 OTA 响应中的 `mqtt_control` 获取独立的设备管理通道配置，保存到 NVS `mqtt_ctrl`。它与语音对话的 `mqtt`／`websocket` 配置分别管理；4G 使用 MQTT 槽位 2，不占用语音 MQTT 的槽位 0。服务端配置示例：
+
+```json
+{
+  "mqtt_control": {
+    "endpoint": "broker.example.com:1883",
+    "auth_url": "https://example.com/device/register",
+    "keepalive": 120
+  }
+}
+```
+
+`endpoint` 格式为主机或 `主机:端口`，默认端口 1883，8883 使用 TLS。可选 `client_id`、`username` 为空时均使用设备 MAC；`keepalive` 限制在 60–65535 秒，未提供时为 120 秒。仅保存已知字段；缺少必需字段或字段类型不正确时不启动该通道。蓝牙绑定状态轮询只读激活状态，不覆盖运行中的通道配置。
+
+认证时向 `auth_url` POST `{"deviceId":"AA:BB:CC:DD:EE:FF"}`。响应支持顶层或 `data` 内的 `token`、`expires`，其中 `expires` 为有效期秒数；若包含 `code`，必须为 `100000`。令牌作为 MQTT 密码，按认证地址缓存到 NVS `auth`；接近到期一小时以内、认证地址改变或连接被拒绝时重新认证，不在日志中输出令牌。
+
+| Topic | 用途 | QoS / retain |
+| --- | --- | --- |
+| `device/<MAC>/cmd` | 下行控制命令 | 订阅 QoS 1 |
+| `device/<MAC>/ack` | 命令执行结果 | QoS 1，不保留 |
+| `device/<MAC>/telemetry` | 每次连接完成后的设备信息 | QoS 1，不保留 |
+| `device/<MAC>/status` | 上下线状态及异常断线遗嘱 | QoS 1，保留 |
+
+设备信息包含 `mac_address`、`uuid`、`version`、`imei`、`iccid`、`brightness`、`volume`、`battery_level`。IMEI／ICCID 保持字符串以保留前导零，Wi-Fi 模式下为空字符串；无背光、音频或电池能力时，对应数值为 `null`。与参考工程一致，不增加固定周期上报；`device_info` 命令通过 ACK 的 `result` 返回当前信息。
+
+命令示例：
+
+```json
+{"msgId":"volume-1","method":"set_volume","params":{"value":60}}
+```
+
+支持 `set_volume`、`set_brightness`、`device_info`、`unbind`。音量／亮度数值截去小数并限制到 0–100；缺少参数、非数字和不支持的命令返回失败。ACK 保留 `msgId`、`method`，例如：
+
+```json
+{"msgId":"volume-1","method":"set_volume","result":{"volume":60},"status":"success"}
+{"msgId":"bad-1","method":"set_volume","status":"failed","reason":"invalid_params"}
+```
+
+上线确认后发布 `{"online":true,"deviceId":"<MAC>","reason":"connected","timestamp":<秒级时间>}`。正常关机、重启、升级、重置或解绑时先发布保留离线状态，并最多等待 PUBACK 3 秒；未确认时保留连接及遗嘱并重试，避免干净断开导致服务端继续保留在线状态。异常断电／掉线由 Broker 发布 `reason=connection_lost` 的离线遗嘱；遗嘱时间未知，因此 `timestamp=null`，本机时间尚未同步时也使用 `null`。关机／重启后台任务先等待控制工作结束，再关闭网络／重启；超时仍继续关机，由遗嘱补充离线状态。
+
+HTTP 认证、AT 命令、发布和 PUBACK 等待均在独立工作任务执行。连接、订阅／上线确认、设备信息发布失败后每 15 秒重试；网络恢复后重新连接并上报，升级失败后恢复控制通道。工作队列、命令积压和 Wi-Fi 消息拼接均有长度限制；旧连接的命令不会跨连接执行。
+
+远程 `unbind` 会关闭旧对话、清空播放与发送队列、使旧协议回调失效，持久删除 `auth`、`mqtt_ctrl`、`mqtt`、`websocket` 凭据，然后按当前网络进入蓝牙配网并绑定或仅绑定会话。先发送解绑 ACK，再发送离线状态。重新绑定确认后重新查询 OTA、初始化对话及控制通道；重复解绑不会关闭已经开启的蓝牙会话。
+
 ## 电源键与上下电
 
 | 操作 | 行为 |
@@ -58,6 +106,8 @@ python scripts/build.py ai-dual-eyed-doll --name ai-dual-eyed-doll
 
 主机测试 `scripts/tests/test_doll_setup.py` 执行实际会话状态类和板级按键函数，覆盖超时、旧回调及乱序响应、短按取消开机、首次持续按压保护、单／双／三击路由和关机只触发一次。原有触摸及电池状态测试继续保留。
 
-ESP-IDF 6.0.2 构建通过，固件为 `build/xiaozhi.bin`，大小 3,169,536 字节，应用分区剩余 23%。新增及相关测试共 11 项通过。全量测试运行 151 项；原始版本运行 147 项，二者均存在相同的 17 个失败和 57 个错误记录（主要为缺失的其他板型及 Windows 主机工具限制），没有新增失败或错误。
+MQTT 专项主机测试执行实际控制逻辑、PUBACK／拼包处理、NVS 删除、解绑／重绑及升级失败恢复／重启流程，覆盖认证缓存、上下线确认、离线失败保留遗嘱、队列满时重试、设备信息、参数校验和旧连接回调隔离。OTA 地址测试覆盖旧官方地址迁移、自定义地址保留及无效地址回退。
 
-实板需核验手机扫描与身份解析、Wi-Fi 扫描及凭据连接、4G 绑定、云端确认后退出、再次双击及超时退出、长按关机后的外设电平和电流、松键与深睡唤醒。编译及主机测试不能替代这些硬件验证。
+ESP-IDF 6.0.2 的 `ai-dual-eyed-doll`（ESP32-S3、16 MB）构建通过，固件为 `build/xiaozhi.bin`，应用分区剩余 23%。MQTT／OTA 专项测试共 19 项通过。全量测试运行 167 项，5 项跳过，存在 17 个失败和 54 个错误；修改前运行 151 项，5 项跳过，存在 17 个失败和 57 个错误。既有问题主要为缺失的其他板型及 Windows 主机工具限制，没有新增失败或错误。
+
+实板需核验手机扫描与身份解析、Wi-Fi 扫描及凭据连接、4G 绑定、云端确认后退出、再次双击及超时退出、长按关机后的外设电平和电流、松键与深睡唤醒。MQTT 尚需连接真实服务分别验证 Wi-Fi／4G 认证、上报与命令、网络中断重连、突然断电遗嘱、关机／重启离线确认和解绑后重绑；OTA 需核验真实服务响应与升级包兼容性。编译及主机测试不能替代这些硬件验证。

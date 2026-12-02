@@ -105,6 +105,14 @@ void Ml307Board::NetworkTask() {
     ESP_LOGI(TAG, "Modem detected successfully");
     // modem_->GetAtUart()->SetDebug(true);
 
+    {
+        const auto imei = modem_->GetImei();
+        const auto iccid = modem_->GetIccid();
+        std::lock_guard<std::mutex> lock(identity_mutex_);
+        imei_ = imei;
+        iccid_ = iccid;
+    }
+
     // Set up network state change callback
     // Note: Don't call GetCarrierName() here as it sends AT command and will block ReceiveTask
     modem_->OnNetworkStateChanged([this](bool network_ready) {
@@ -149,6 +157,11 @@ void Ml307Board::NetworkTask() {
     std::string module_revision = modem_->GetModuleRevision();
     std::string imei = modem_->GetImei();
     std::string iccid = modem_->GetIccid();
+    {
+        std::lock_guard<std::mutex> lock(identity_mutex_);
+        imei_ = imei;
+        iccid_ = iccid;
+    }
     ESP_LOGI(TAG, "ML307 Revision: %s", module_revision.c_str());
     ESP_LOGI(TAG, "ML307 IMEI: %s", imei.c_str());
     ESP_LOGI(TAG, "ML307 ICCID: %s", iccid.c_str());
@@ -167,6 +180,15 @@ void Ml307Board::StartNetwork() {
 
 NetworkInterface* Ml307Board::GetNetwork() {
     return modem_.get();
+}
+
+std::string Ml307Board::GetImei() {
+    std::lock_guard<std::mutex> lock(identity_mutex_);
+    return imei_;
+}
+std::string Ml307Board::GetIccid() {
+    std::lock_guard<std::mutex> lock(identity_mutex_);
+    return iccid_;
 }
 
 const char* Ml307Board::GetNetworkStateIcon() {

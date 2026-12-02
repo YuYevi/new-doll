@@ -6,6 +6,7 @@
 #include "cjson_utils.h"
 #include "display.h"
 #include "mcp_server.h"
+#include "mqtt_control.h"
 #include "mqtt_protocol.h"
 #include "settings.h"
 #include "system_info.h"
@@ -302,6 +303,9 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             HandleSetupTick();
+            if (reactivation_pending_ && !setup_session_.IsActive() && network_connected_ &&
+                GetDeviceState() == kDeviceStateIdle)
+                StartActivation();
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
@@ -370,6 +374,68 @@ void Application::ToggleSetupMode(BleSetupMode setup_mode) {
     HandleSetupTick();
 }
 
+bool Application::HandleRemoteUnbind(BleSetupMode setup_mode) {
+    // 此方法由 MqttControl 在 Application 主任务中调用。保持清理过程同步，
+    // 确保调用方仅在旧对话会话失效后才发布 ACK。
+    if (shutting_down_ || activation_task_handle_ || GetDeviceState() == kDeviceStateUpgrading)
+        return false;
+    ESP_LOGI(TAG, "正在处理远程解绑");
+
+    if (GetDeviceState() == kDeviceStateNotifying) {
+        StopNotification();
+    }
+
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.EnableWakeWordDetection(false);
+    while (audio_service_.PopPacketFromSendQueue()) {
+    }
+
+    ++protocol_generation_;
+    if (protocol_ != nullptr) {
+        if (protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
+        protocol_.reset();
+    }
+    audio_service_.ResetDecoder();
+
+    activation_ready_ = false;
+    awaiting_rebind_ = true;
+    last_error_message_.clear();
+    xEventGroupClearBits(event_group_, MAIN_EVENT_ERROR);
+    reactivation_pending_ = false;
+    ota_.reset();
+    HideStartupWakeWordHint();
+
+    // 解绑后，对话和控制凭据不能在重启后继续保留。
+    Settings("auth", true).EraseAll();
+    Settings("mqtt_ctrl", true).EraseAll();
+    Settings("mqtt", true).EraseAll();
+    Settings("websocket", true).EraseAll();
+
+    if (GetDeviceState() != kDeviceStateIdle) {
+        SetDeviceState(kDeviceStateIdle);
+    }
+
+    // 已存在的配置会话已经是目标最终状态。此时调用 ToggleSetupMode 会关闭会话，
+    // 因为该方法是面向用户的切换操作，而不是进入操作。
+    if (!setup_session_.IsActive()) {
+        ToggleSetupMode(setup_mode);
+    }
+
+    const bool setup_started =
+        setup_session_.IsActive() && Board::GetInstance().IsBleBindModeActive();
+    if (!setup_started) {
+        ESP_LOGE(TAG, "远程解绑清理已完成，但未能进入配网或绑定模式");
+        return false;
+    }
+
+    // 进入 BLE 模式时，ToggleSetupMode 可能已经触发状态变化；
+    // 在整个绑定会话期间保持禁用唤醒词检测。
+    audio_service_.EnableWakeWordDetection(false);
+    return true;
+}
+
 void Application::ExitSetupMode(const char* reason) {
     if (!setup_session_.IsActive())
         return;
@@ -380,7 +446,7 @@ void Application::ExitSetupMode(const char* reason) {
     auto& board = Board::GetInstance();
     board.OnSetupModeChanged(false, setup_mode_);
     board.ExitBleBindMode();
-    if (!shutting_down_ && startup_completed_ && GetDeviceState() == kDeviceStateIdle) {
+    if (!shutting_down_ && activation_ready_ && GetDeviceState() == kDeviceStateIdle) {
         audio_service_.EnableWakeWordDetection(true);
     }
 }
@@ -413,6 +479,11 @@ void Application::ObserveSetupActivation(uint32_t session_id, bool pending,
                  pending ? "待激活" : "无待处理激活要求");
         if (setup_session_.ObserveActivation(session_id, pending, now, query_started_us)) {
             ExitSetupMode("云端已确认绑定成功");
+            if (awaiting_rebind_) {
+                awaiting_rebind_ = false;
+                reactivation_pending_ = true;
+                StartActivation();
+            }
         }
     }
 }
@@ -464,8 +535,11 @@ void Application::HandleSetupTick() {
     xTaskNotifyGive(setup_poll_task_handle_);
 }
 
-void Application::PrepareForShutdown() {
+void Application::PrepareForShutdown(const std::string& reason) {
     shutting_down_ = true;
+    activation_ready_ = false;
+    ++protocol_generation_;
+    MqttControl::GetInstance().Stop(reason);
     ExitSetupMode("设备关机");
     Board::GetInstance().ExitBleBindMode();
     esp_timer_stop(clock_timer_handle_);
@@ -481,22 +555,13 @@ void Application::HandleNetworkConnectedEvent() {
     network_connected_ = true;
     auto state = GetDeviceState();
 
-    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-        // Network is ready, start activation
-        SetDeviceState(kDeviceStateActivating);
-        if (activation_task_handle_ != nullptr) {
-            ESP_LOGW(TAG, "Activation task already running");
-            return;
-        }
-
-        xTaskCreate(
-            [](void* arg) {
-                Application* app = static_cast<Application*>(arg);
-                app->ActivationTask();
-                app->activation_task_handle_ = nullptr;
-                vTaskDelete(NULL);
-            },
-            "activation", 4096 * 2, this, 2, &activation_task_handle_);
+    if (reactivation_pending_ && !setup_session_.IsActive()) {
+        StartActivation();
+    } else if (!awaiting_rebind_ &&
+               (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring)) {
+        StartActivation();
+    } else if (activation_ready_ && start_mqtt_control_) {
+        MqttControl::GetInstance().Start();
     }
 
     // Update the status bar immediately to show the network state
@@ -506,6 +571,7 @@ void Application::HandleNetworkConnectedEvent() {
 
 void Application::HandleNetworkDisconnectedEvent() {
     network_connected_ = false;
+    MqttControl::GetInstance().Stop("network_lost");
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateNotifying) {
@@ -514,7 +580,8 @@ void Application::HandleNetworkDisconnectedEvent() {
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+        if (protocol_)
+            protocol_->CloseAudioChannel();
     }
 
     // Update the status bar immediately to show the network state
@@ -524,23 +591,25 @@ void Application::HandleNetworkDisconnectedEvent() {
 
 void Application::HandleActivationDoneEvent() {
     ESP_LOGI(TAG, "Activation done");
+    activation_task_handle_ = nullptr;
 
     SystemInfo::PrintHeapStats();
     SetDeviceState(kDeviceStateIdle);
 
-    has_server_time_ = ota_->HasServerTime();
+    has_server_time_ = ota_ && ota_->HasServerTime();
 
     // Protocol start may have already raised MAIN_EVENT_ERROR. Do not replace
     // that alert with the "ready" UI/sound — the main loop can process both
     // events back-to-back because the activation task is lower priority.
-    const bool has_error = !last_error_message_.empty();
+    const bool has_error = !activation_ready_ || !last_error_message_.empty();
     if (!startup_completed_) {
         startup_completed_ = true;
         pending_startup_wake_word_hint_ = !has_error;
     }
     if (!has_error) {
         auto display = Board::GetInstance().GetDisplay();
-        std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
+        std::string message =
+            std::string(Lang::Strings::VERSION) + (ota_ ? ota_->GetCurrentVersion() : "");
         display->ShowNotification(message.c_str());
         display->SetChatMessage("system", "");
     }
@@ -549,12 +618,35 @@ void Application::HandleActivationDoneEvent() {
     ota_.reset();
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    if (activation_ready_ && start_mqtt_control_ && network_connected_) {
+        MqttControl::GetInstance().Start();
+    }
+    if (reactivation_pending_)
+        reactivation_pending_ = !activation_ready_;
 
     if (!has_error) {
         Schedule([this]() {
             // Play the success sound to indicate the device is ready
             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
         });
+    }
+}
+
+void Application::StartActivation() {
+    if (shutting_down_ || !network_connected_ || activation_task_handle_ ||
+        (awaiting_rebind_ && setup_session_.IsActive()))
+        return;
+    if (!SetDeviceState(kDeviceStateActivating))
+        return;
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* app = static_cast<Application*>(arg);
+                app->ActivationTask();
+                vTaskDelete(nullptr);
+            },
+            "activation", 8192, this, 2, &activation_task_handle_) != pdPASS) {
+        activation_task_handle_ = nullptr;
+        SetDeviceState(kDeviceStateIdle);
     }
 }
 
@@ -566,13 +658,14 @@ void Application::ActivationTask() {
     CheckAssetsVersion();
 
     // Check for new firmware version
-    CheckNewVersion();
+    const bool verified = CheckNewVersion();
+    start_mqtt_control_ = verified && ota_ && ota_->HasMqttControlConfig();
 
     if (shutting_down_)
         return;
 
     // Initialize the protocol
-    InitializeProtocol();
+    activation_ready_ = verified && InitializeProtocol();
 
     // Signal completion to main loop
     xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
@@ -645,8 +738,9 @@ void Application::CheckAssetsVersion() {
     }
 }
 
-void Application::CheckNewVersion() {
+bool Application::CheckNewVersion() {
     const int MAX_RETRY = 10;
+    bool binding_seen = reactivation_pending_;
     int retry_count = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
 
@@ -656,7 +750,7 @@ void Application::CheckNewVersion() {
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
         if (shutting_down_)
-            return;
+            return false;
         NetworkResult<> check;
         {
             std::lock_guard<std::mutex> lock(activation_check_mutex_);
@@ -675,7 +769,7 @@ void Application::CheckNewVersion() {
             retry_count++;
             if (retry_count >= MAX_RETRY) {
                 ESP_LOGE(TAG, "Too many retries, exit version check");
-                return;
+                return false;
             }
 
             const auto& err = check.error();
@@ -711,9 +805,10 @@ void Application::CheckNewVersion() {
         retry_count = 0;
         retry_delay = 10;  // Reset retry delay
 
-        if (ota_->HasNewVersion() && setup_session_id_.load() == 0) {
+        binding_seen = binding_seen || ota_->HasActivationCode() || ota_->HasActivationChallenge();
+        if (ota_->HasNewVersion() && !binding_seen && setup_session_id_.load() == 0) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
-                return;  // This line will never be reached after reboot
+                return false;  // 重启后不会执行到此处。
             }
             // If upgrade failed, continue to normal operation
         }
@@ -721,8 +816,7 @@ void Application::CheckNewVersion() {
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
         if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
-            // Exit the loop if done checking new version
-            break;
+            return true;
         }
 
         display->SetStatus(Lang::Strings::ACTIVATION);
@@ -759,7 +853,7 @@ void Application::CheckNewVersion() {
     }
 }
 
-void Application::InitializeProtocol() {
+bool Application::InitializeProtocol() {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
     auto codec = board.GetAudioCodec();
@@ -775,39 +869,62 @@ void Application::InitializeProtocol() {
         protocol_ = std::make_unique<MqttProtocol>();
     }
 
-    protocol_->OnConnected([this]() { DismissAlert(); });
-
-    protocol_->OnNetworkError([this](const std::string& message) {
-        last_error_message_ = message;
-        xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+    const auto protocol_generation = protocol_generation_.load();
+    protocol_->OnConnected([this, protocol_generation]() {
+        Schedule([this, protocol_generation]() {
+            if (protocol_generation == protocol_generation_)
+                DismissAlert();
+        });
     });
 
-    protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
-        }
+    protocol_->OnNetworkError([this, protocol_generation](const std::string& message) {
+        Schedule([this, protocol_generation, message]() {
+            if (protocol_generation != protocol_generation_)
+                return;
+            last_error_message_ = message;
+            xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+        });
     });
 
-    protocol_->OnAudioChannelOpened([this, codec, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-        if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
-            ESP_LOGW(TAG,
-                     "Server sample rate %d does not match device output sample rate %d, "
-                     "resampling may cause distortion",
-                     protocol_->server_sample_rate(), codec->output_sample_rate());
-        }
+    protocol_->OnIncomingAudio(
+        [this, protocol_generation](std::unique_ptr<AudioStreamPacket> packet) {
+            if (protocol_generation != protocol_generation_)
+                return;
+            if (GetDeviceState() == kDeviceStateSpeaking) {
+                audio_service_.PushPacketToDecodeQueue(std::move(packet));
+            }
+        });
+
+    protocol_->OnAudioChannelOpened([this, codec, &board, protocol_generation]() {
+        Schedule([this, codec, &board, protocol_generation]() {
+            if (protocol_generation != protocol_generation_ || !protocol_)
+                return;
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
+                ESP_LOGW(TAG,
+                         "Server sample rate %d does not match device output sample rate %d, "
+                         "resampling may cause distortion",
+                         protocol_->server_sample_rate(), codec->output_sample_rate());
+            }
+        });
     });
 
-    protocol_->OnAudioChannelClosed([this, &board]() {
+    protocol_->OnAudioChannelClosed([this, &board, protocol_generation]() {
+        if (protocol_generation != protocol_generation_)
+            return;
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Schedule([this]() {
+        Schedule([this, protocol_generation]() {
+            if (protocol_generation != protocol_generation_)
+                return;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
         });
     });
 
-    protocol_->OnIncomingJson([this, display](const cJSON* root) {
+    protocol_->OnIncomingJson([this, display, protocol_generation](const cJSON* root) {
+        if (protocol_generation != protocol_generation_)
+            return;
         // Parse JSON data
         auto type = cJSON_GetObjectItem(root, "type");
         if (!cJSON_IsString(type)) {
@@ -843,8 +960,10 @@ void Application::InitializeProtocol() {
                 }
             }
 
-            Schedule([this, url = std::string(audio_url->valuestring),
+            Schedule([this, protocol_generation, url = std::string(audio_url->valuestring),
                       subtitles = std::move(subtitles)]() mutable {
+                if (protocol_generation != protocol_generation_)
+                    return;
                 StartNotification(std::move(url), std::move(subtitles));
             });
         } else if (strcmp(type->valuestring, "tts") == 0) {
@@ -853,12 +972,16 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                Schedule([this, protocol_generation]() {
+                    if (protocol_generation != protocol_generation_)
+                        return;
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                Schedule([this, protocol_generation]() {
+                    if (protocol_generation != protocol_generation_)
+                        return;
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -916,7 +1039,11 @@ void Application::InitializeProtocol() {
                 ESP_LOGI(TAG, "System command: %s", command->valuestring);
                 if (strcmp(command->valuestring, "reboot") == 0) {
                     // Do a reboot if user requests a OTA update
-                    Schedule([this]() { Reboot(); });
+                    Schedule([this, protocol_generation]() {
+                        if (protocol_generation != protocol_generation_)
+                            return;
+                        Reboot();
+                    });
                 } else {
                     ESP_LOGW(TAG, "Unknown system command: %s", command->valuestring);
                 }
@@ -952,7 +1079,7 @@ void Application::InitializeProtocol() {
         }
     });
 
-    protocol_->Start();
+    return protocol_->Start();
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
@@ -1008,7 +1135,7 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
 void Application::HandleToggleChatEvent() {
-    if (!Board::GetInstance().AllowAutomaticSetup() && !startup_completed_)
+    if (!Board::GetInstance().AllowAutomaticSetup() && !activation_ready_)
         return;
     if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
         return;
@@ -1080,7 +1207,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
-    if (!Board::GetInstance().AllowAutomaticSetup() && !startup_completed_)
+    if (!Board::GetInstance().AllowAutomaticSetup() && !activation_ready_)
         return;
     if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
         return;
@@ -1265,8 +1392,8 @@ void Application::HandleStateChangedEvent() {
                     "neutral");  // Then set emotion (wechat mode checks child count)
             }
             audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(!setup_session_.IsActive() &&
-                                                   !board.IsBleBindModeActive());
+            audio_service_.EnableWakeWordDetection(
+                activation_ready_ && !setup_session_.IsActive() && !board.IsBleBindModeActive());
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1509,19 +1636,18 @@ ListeningMode Application::GetDefaultListeningMode() const {
 }
 
 void Application::Reboot() {
-    ESP_LOGI(TAG, "Rebooting...");
-    if (GetDeviceState() == kDeviceStateNotifying) {
-        StopNotification();
-    }
-    // Disconnect the audio channel
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        protocol_->CloseAudioChannel();
-    }
-    protocol_.reset();
-    audio_service_.Stop();
-
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_restart();
+    if (shutting_down_)
+        return;
+    PrepareForShutdown("reboot");
+    ESP_ERROR_CHECK(xTaskCreate(
+                        [](void*) {
+                            MqttControl::GetInstance().WaitStopped();
+                            vTaskDelay(pdMS_TO_TICKS(1000));
+                            esp_restart();
+                        },
+                        "reboot", 4096, nullptr, 5, nullptr) == pdPASS
+                        ? ESP_OK
+                        : ESP_ERR_NO_MEM);
 }
 
 bool Application::UpgradeFirmware(const std::string& url, const std::string& version) {
@@ -1540,6 +1666,7 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         ESP_LOGI(TAG, "Closing audio channel before firmware upgrade");
         protocol_->CloseAudioChannel();
     }
+    MqttControl::GetInstance().Stop("upgrade");
     ESP_LOGI(TAG, "Starting firmware upgrade from URL: %s", upgrade_url.c_str());
 
     Alert(Lang::Strings::OTA_UPGRADE, Lang::Strings::UPGRADING, "download",
@@ -1572,6 +1699,13 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "cancel",
               Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(3000));
+        Schedule([this]() {
+            if (shutting_down_)
+                return;
+            SetDeviceState(kDeviceStateIdle);
+            if (activation_ready_ && start_mqtt_control_ && network_connected_)
+                MqttControl::GetInstance().Start();
+        });
         return false;
     } else {
         // Upgrade success, reboot immediately
@@ -1693,6 +1827,9 @@ void Application::ResetProtocol() {
             protocol_->CloseAudioChannel();
         }
         // Reset protocol
+        ++protocol_generation_;
+        activation_ready_ = false;
+        MqttControl::GetInstance().Stop("reset");
         protocol_.reset();
     });
 }

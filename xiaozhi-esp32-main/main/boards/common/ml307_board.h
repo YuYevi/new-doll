@@ -4,6 +4,7 @@
 #include <at_modem.h>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include "board.h"
 
 class Ml307Board : public Board {
@@ -12,6 +13,8 @@ protected:
     std::atomic_bool network_stop_requested_{false};
     std::atomic_bool network_started_{false};
     bool RetryDelay(int milliseconds);
+    std::mutex identity_mutex_;
+    std::string imei_, iccid_;
     gpio_num_t tx_pin_;
     gpio_num_t rx_pin_;
     gpio_num_t dtr_pin_;
@@ -33,6 +36,8 @@ public:
     void RequestNetworkStop() { network_stop_requested_ = true; }
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) override;
     virtual NetworkInterface* GetNetwork() override;
+    std::string GetImei() override;
+    std::string GetIccid() override;
     virtual const char* GetNetworkStateIcon() override;
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override;
     virtual AudioCodec* GetAudioCodec() override { return nullptr; }

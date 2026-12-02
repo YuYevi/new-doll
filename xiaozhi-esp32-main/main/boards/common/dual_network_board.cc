@@ -137,6 +137,9 @@ NetworkInterface* DualNetworkBoard::GetNetwork() {
     return current_board_->GetNetwork();
 }
 
+std::string DualNetworkBoard::GetImei() { return current_board_->GetImei(); }
+std::string DualNetworkBoard::GetIccid() { return current_board_->GetIccid(); }
+
 const char* DualNetworkBoard::GetNetworkStateIcon() {
     return current_board_->GetNetworkStateIcon();
 }

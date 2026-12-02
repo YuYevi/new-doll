@@ -12,6 +12,7 @@
 #include "dual_network_board.h"
 #include "led/gpio_led.h"
 #include "mcp_server.h"
+#include "mqtt_control.h"
 #include "system_reset.h"
 
 #include <atomic>
@@ -179,7 +180,6 @@ private:
 
     void Shutdown() {
         Application::GetInstance().PrepareForShutdown();
-        PrepareNetworkForSleep();
         esp_timer_stop(touch_timer_);
         esp_timer_stop(battery_timer_);
         static_cast<GpioLed*>(GetLed())->TurnOff();
@@ -188,6 +188,8 @@ private:
         ESP_ERROR_CHECK(xTaskCreate(
                             [](void* arg) {
                                 auto* self = static_cast<AiDualEyedDollBoard*>(arg);
+                                MqttControl::GetInstance().WaitStopped();
+                                self->PrepareNetworkForSleep();
                                 while (self->IsBleBindModeActive()) {
                                     self->ExitBleBindMode();
                                     vTaskDelay(pdMS_TO_TICKS(20));
@@ -541,6 +543,14 @@ public:
     }
 
     bool AllowAutomaticSetup() const override { return false; }
+
+    bool OnRemoteUnbind() override {
+        if (shutting_down_)
+            return false;
+        return Application::GetInstance().HandleRemoteUnbind(
+            GetNetworkType() == NetworkType::WIFI ? BleSetupMode::WIFI_PROVISION_AND_BIND
+                                                  : BleSetupMode::BIND_ONLY);
+    }
 
     void OnSetupModeChanged(bool active, BleSetupMode mode) override {
         if (!display_ || shutting_down_)

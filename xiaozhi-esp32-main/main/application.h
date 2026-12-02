@@ -117,8 +117,9 @@ public:
     // Called from the application task. BLE callbacks use Schedule().
     void ToggleSetupMode(BleSetupMode setup_mode);
     void NotifyWifiProvisioned(uint32_t session_id);
+    bool HandleRemoteUnbind(BleSetupMode setup_mode);
     uint32_t GetSetupSessionId() const { return setup_session_id_.load(); }
-    void PrepareForShutdown();
+    void PrepareForShutdown(const std::string& reason = "shutdown");
 
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
@@ -162,6 +163,11 @@ private:
 
     bool has_server_time_ = false;
     bool startup_completed_ = false;
+    std::atomic_bool activation_ready_{false};
+    bool awaiting_rebind_ = false;
+    bool reactivation_pending_ = false;
+    bool start_mqtt_control_ = false;
+    std::atomic<uint32_t> protocol_generation_{0};
     bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
     bool assets_version_checked_ = false;
@@ -204,11 +210,12 @@ private:
 
     // Activation task (runs in background)
     void ActivationTask();
+    void StartActivation();
 
     // Helper methods
     void CheckAssetsVersion();
-    void CheckNewVersion();
-    void InitializeProtocol();
+    bool CheckNewVersion();
+    bool InitializeProtocol();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
     ListeningMode GetDefaultListeningMode() const;

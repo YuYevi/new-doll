@@ -79,6 +79,8 @@ public:
     virtual ~Board() = default;
     virtual std::string GetBoardType() = 0;
     virtual std::string GetUuid() { return uuid_; }
+    virtual std::string GetImei() { return {}; }
+    virtual std::string GetIccid() { return {}; }
     virtual Backlight* GetBacklight() { return nullptr; }
     virtual Led* GetLed();
     virtual AudioCodec* GetAudioCodec() = 0;
@@ -102,6 +104,7 @@ public:
     virtual void ExitBleBindMode() {}
     virtual bool IsBleBindModeActive() const { return false; }
     virtual bool AllowAutomaticSetup() const { return true; }
+    virtual bool OnRemoteUnbind() { return false; }
     virtual void OnSetupModeChanged(bool active, BleSetupMode setup_mode) {
         (void)active;
         (void)setup_mode;
