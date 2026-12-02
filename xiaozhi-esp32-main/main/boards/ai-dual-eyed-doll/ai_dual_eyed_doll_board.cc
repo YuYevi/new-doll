@@ -5,6 +5,7 @@
 #include "codecs/box_audio_codec.h"
 #include "codecs/es8311_audio_codec.h"
 #include "common/board_power.h"
+#include "common/board_sounds.h"
 #include "common/dual_eye_display.h"
 #include "common/lsm6ds3tr_c.h"
 #include "config.h"
@@ -79,8 +80,13 @@ private:
     esp_timer_handle_t battery_timer_ = nullptr;
     esp_timer_handle_t touch_timer_ = nullptr;
     int64_t touch_ready_after_ = 0;
-    int64_t touch_last_us_[2] = {};
-    int touch_level_[2] = {};
+    struct TouchState {
+        int raw_level = 0;
+        int stable_level = 0;
+        int64_t raw_changed_us = 0;
+        int64_t last_event_us = 0;
+    };
+    TouchState touch_state_[2] = {};
 
     static void BatteryTimerCallback(void* arg) {
         static_cast<AiDualEyedDollBoard*>(arg)->UpdateBatteryStatus();
@@ -307,19 +313,62 @@ private:
         display_ = new DualEyeDisplay(left_io, left_panel, right_io, right_panel);
     }
 
+    void PlayTouchReaction(const char* emotion, const std::string_view& sound) {
+        Application::GetInstance().Schedule([this, emotion, sound]() {
+            if (shutting_down_ || display_ == nullptr)
+                return;
+            // 反应未完成时不重复播放表情，也不追加提示音。
+            if (!display_->ShowReaction(emotion))
+                return;
+            const auto state = Application::GetInstance().GetDeviceState();
+            // 对话期间只显示表情，避免本地提示音干扰语音。
+            if (state != kDeviceStateConnecting && state != kDeviceStateListening &&
+                state != kDeviceStateSpeaking) {
+                Application::GetInstance().PlaySound(sound);
+            }
+        });
+    }
+
+    static bool OnShake(void* context) {
+        auto* board = static_cast<AiDualEyedDollBoard*>(context);
+        return !board->shutting_down_ && board->display_ != nullptr &&
+               board->display_->ShowReaction("vertigo");
+    }
+
+    void OnTouch(int index) {
+        if (shutting_down_)
+            return;
+        ESP_LOGI(TAG, "触摸输入 %d", index + 1);
+        if (index == 0)
+            PlayTouchReaction("happy", BoardSounds::OGG_SHORT_LAUGH);
+        else
+            PlayTouchReaction("angry", BoardSounds::OGG_TSUNDERE);
+    }
+
     void PollTouches() {
-        const int64_t now = esp_timer_get_time();
+        if (shutting_down_)
+            return;
         const gpio_num_t pins[] = {TOUCH_1_GPIO, TOUCH_2_GPIO};
+        const int64_t now = esp_timer_get_time();
+        const bool ready = now >= touch_ready_after_;
         for (int i = 0; i < 2; ++i) {
             const int level = gpio_get_level(pins[i]);
-            if (level == touch_level_[i])
+            auto& state = touch_state_[i];
+            if (level != state.raw_level) {
+                state.raw_level = level;
+                state.raw_changed_us = now;
                 continue;
-            touch_level_[i] = level;
-            // 翻转输出的两个方向均表示一次触摸，上电校准和短间隔抖动不触发。
-            if (now < touch_ready_after_ || now - touch_last_us_[i] < TOUCH_INTERVAL_MS * 1000LL)
+            }
+            if (level == state.stable_level ||
+                now - state.raw_changed_us < TOUCH_DEBOUNCE_MS * 1000LL)
                 continue;
-            touch_last_us_[i] = now;
-            ESP_LOGI(TAG, "触摸 %d 触发，电平: %d", i + 1, level);
+            state.stable_level = level;
+            // 直接模式仅响应稳定的低电平按下，校准和松手不触发。
+            if (!ready || level != TOUCH_ACTIVE_LEVEL ||
+                now - state.last_event_us < TOUCH_INTERVAL_MS * 1000LL)
+                continue;
+            state.last_event_us = now;
+            OnTouch(i);
         }
     }
 
@@ -332,9 +381,18 @@ private:
         ESP_ERROR_CHECK(gpio_config(&config));
         // TCA9554 INT 为开漏输出，触摸和 USB 检测不启用内部上下拉。
         ESP_ERROR_CHECK(gpio_pullup_en(IO_EXPANDER_INT_GPIO));
-        touch_level_[0] = gpio_get_level(TOUCH_1_GPIO);
-        touch_level_[1] = gpio_get_level(TOUCH_2_GPIO);
-        touch_ready_after_ = esp_timer_get_time() + TOUCH_SETTLE_MS * 1000LL;
+        const gpio_num_t pins[] = {TOUCH_1_GPIO, TOUCH_2_GPIO};
+        const int64_t now = esp_timer_get_time();
+        for (int i = 0; i < 2; ++i) {
+            const int level = gpio_get_level(pins[i]);
+            touch_state_[i] = {
+                .raw_level = level,
+                .stable_level = level,
+                .raw_changed_us = now,
+                .last_event_us = 0,
+            };
+        }
+        touch_ready_after_ = now + TOUCH_SETTLE_MS * 1000LL;
 
         esp_timer_create_args_t timer_args = {};
         timer_args.callback = [](void* arg) {
@@ -502,7 +560,7 @@ public:
         UpdateBatteryStatus();
 
         InitializeTimer();
-        imu_ = std::make_unique<Lsm6ds3trC>(i2c_bus_, [](void*) { return true; }, nullptr);
+        imu_ = std::make_unique<Lsm6ds3trC>(i2c_bus_, OnShake, this);
         imu_->Start();
 
         if (display_->SetScreenEnabled(true))

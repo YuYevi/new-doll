@@ -584,7 +584,10 @@ void DualEyeDisplay::SetSetupMode(bool active, bool is_wifi) {
 
 bool DualEyeDisplay::ShowReaction(const char* emotion) {
     if (!Lock()) return false;
-    const bool accepted = ready_ && screen_enabled_ && FindAnimation(emotion) != nullptr;
+    // 一轮反应完成前拒绝新请求，避免重复触摸打断动画或堆积提示音。
+    const bool accepted = ready_ && screen_enabled_ && FindAnimation(emotion) != nullptr &&
+                          playback_mode_ != PlaybackMode::kReaction && !reaction_pending_ &&
+                          reaction_emotion_[0] == '\0';
     if (accepted) {
         strncpy(reaction_emotion_, emotion, sizeof(reaction_emotion_) - 1);
         reaction_emotion_[sizeof(reaction_emotion_) - 1] = '\0';

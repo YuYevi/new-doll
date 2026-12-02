@@ -63,12 +63,14 @@
 #define IO_EXPANDER_4G_ENABLE IO_EXPANDER_PIN_NUM_6    // 4G 电源使能，高电平有效。
 #define IO_EXPANDER_LCD_ENABLE IO_EXPANDER_PIN_NUM_7   // LCD 电源使能，低电平有效。
 
-// 两路 TTP233H 触摸输出为翻转模式，每次触摸改变一次电平。
+// 两路触摸与参考工程一致，使用直接模式、低电平有效。
 #define TOUCH_1_GPIO GPIO_NUM_16
 #define TOUCH_2_GPIO GPIO_NUM_17
-#define TOUCH_SETTLE_MS 2000  // 上电校准期间不打印触摸事件。
+#define TOUCH_ACTIVE_LEVEL 0
+#define TOUCH_SETTLE_MS 2000  // 上电校准期间不触发反馈。
 #define TOUCH_POLL_MS 20
-#define TOUCH_INTERVAL_MS 200
+#define TOUCH_DEBOUNCE_MS 50
+#define TOUCH_INTERVAL_MS 300
 
 // LSM6DS3TR-C：共享 GPIO6/7 I2C 总线，使用加速度轮询检测摇动。
 #define IMU_I2C_ADDRESS 0x6B

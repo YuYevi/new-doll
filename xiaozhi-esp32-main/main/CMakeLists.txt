@@ -673,6 +673,7 @@ elseif(CONFIG_BOARD_TYPE_AI_DUAL_EYED_DOLL)
     set(BUILTIN_ICON_FONT "")
     set(DEFAULT_EMOJI_COLLECTION "")
     set(DEFAULT_ASSETS_EXTRA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/assets/animations")
+    file(GLOB BOARD_EMBED_FILES ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/assets/voice/*.ogg)
 elseif(CONFIG_BOARD_TYPE_LILYGO_T_CIRCLE_S3)
     set(BOARD_DIR "lilygo/t-circle-s3")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
@@ -1209,7 +1210,7 @@ if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
+                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${BOARD_EMBED_FILES}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES
