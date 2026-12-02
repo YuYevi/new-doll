@@ -296,7 +296,7 @@ private:
 
     void InitializeEyes() {
         // 共用复位前先拉高两个片选，之后左右眼使用独立的 SPI 设备。
-        for (const auto cs_pin : {DISPLAY_SPI_CS_PIN, DISPLAY_SPI_CS2_PIN}) {
+        for (const auto cs_pin : {DISPLAY_SPI_CS1_PIN, DISPLAY_SPI_CS2_PIN}) {
             ESP_ERROR_CHECK(gpio_set_level(cs_pin, 1));
             ESP_ERROR_CHECK(gpio_set_direction(cs_pin, GPIO_MODE_OUTPUT));
         }
@@ -308,8 +308,8 @@ private:
 
         esp_lcd_panel_io_handle_t left_io = nullptr, right_io = nullptr;
         esp_lcd_panel_handle_t left_panel = nullptr, right_panel = nullptr;
-        CreateEyePanel(DISPLAY_SPI_CS_PIN, &left_io, &left_panel);
-        CreateEyePanel(DISPLAY_SPI_CS2_PIN, &right_io, &right_panel);
+        CreateEyePanel(DISPLAY_SPI_CS2_PIN, &left_io, &left_panel);
+        CreateEyePanel(DISPLAY_SPI_CS1_PIN, &right_io, &right_panel);
         display_ = new DualEyeDisplay(left_io, left_panel, right_io, right_panel);
     }
 
