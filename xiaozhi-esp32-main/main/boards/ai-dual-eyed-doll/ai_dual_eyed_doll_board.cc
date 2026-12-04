@@ -1,3 +1,5 @@
+#include <esp_attr.h>
+#include <esp_rtc_time.h>
 #include <esp_sleep.h>
 #include "application.h"
 #include "assets/lang_config.h"
@@ -34,6 +36,11 @@
 
 #define AUDIO_INPUT_REFERENCE true
 
+// RTC 内存仅用于区分自动休眠与手动关机；冷启动和软件复位不会跳过开机检查。
+static RTC_DATA_ATTR bool s_standby_sleep = false;
+static RTC_DATA_ATTR uint64_t s_sleep_started_us = 0;
+static RTC_DATA_ATTR uint64_t s_standby_wake_mask = 0;
+
 // BOE 0.9 英寸 ST7735S 电源、帧率、VCOM 和伽马设置。
 struct PanelInitCmd {
     uint8_t cmd;
@@ -68,6 +75,19 @@ private:
     esp_io_expander_handle_t io_expander_ = nullptr;
     std::unique_ptr<Button> boot_button_;
     std::atomic_bool shutting_down_{false};
+    std::atomic<uint32_t> sleep_request_generation_{0};
+    std::atomic<int64_t> last_user_activity_us_{0};
+    bool standby_sleep_ = false;
+    bool standby_wakeup_ = false;
+    bool wake_report_pending_ = false;
+    struct WakeReport {
+        int reset_reason = 0;
+        bool was_standby = false;
+        uint32_t causes = 0;
+        uint64_t gpio_mask = 0;
+        uint64_t armed_mask = 0;
+        uint64_t sleep_duration_us = 0;
+    } wake_report_;
     bool power_button_released_ = false;
     bool power_press_accepted_ = false;
     DualEyeDisplay* display_ = nullptr;
@@ -91,7 +111,31 @@ private:
     TouchState touch_state_[2] = {};
 
     static void BatteryTimerCallback(void* arg) {
-        static_cast<AiDualEyedDollBoard*>(arg)->UpdateBatteryStatus();
+        auto* self = static_cast<AiDualEyedDollBoard*>(arg);
+        // USB 原生串口重连会漏掉最早的启动日志，第一次周期回调再补报。
+        if (self->wake_report_pending_) {
+            self->wake_report_pending_ = false;
+            self->LogWakeupReport();
+        }
+        self->UpdateBatteryStatus();
+    }
+
+    void LogWakeupReport() {
+        ESP_LOGI(TAG,
+                 "休眠诊断：reset=%d, standby=%d, causes=0x%lx, GPIO mask=0x%llx, "
+                 "armed=0x%llx, sleep_ms=%llu",
+                 wake_report_.reset_reason, wake_report_.was_standby,
+                 static_cast<unsigned long>(wake_report_.causes),
+                 static_cast<unsigned long long>(wake_report_.gpio_mask),
+                 static_cast<unsigned long long>(wake_report_.armed_mask),
+                 static_cast<unsigned long long>(wake_report_.sleep_duration_us / 1000));
+        if (wake_report_.reset_reason == ESP_RST_DEEPSLEEP) {
+            ESP_LOGI(TAG, "唤醒来源：KEY=%d TOUCH1=%d TOUCH2=%d IMU=%d",
+                     (wake_report_.causes & (1UL << ESP_SLEEP_WAKEUP_EXT0)) != 0,
+                     (wake_report_.gpio_mask & (1ULL << TOUCH_1_GPIO)) != 0,
+                     (wake_report_.gpio_mask & (1ULL << TOUCH_2_GPIO)) != 0,
+                     (wake_report_.gpio_mask & (1ULL << IMU_INT1_GPIO)) != 0);
+        }
     }
 
     // 更新电池状态
@@ -145,6 +189,8 @@ private:
     void InitializeTca9554() { io_expander_ = DollPower::InitializeExpander(i2c_bus_); }
 
     bool QualifyPowerOn() {
+        if (standby_wakeup_)
+            return true;
         const bool ext0_wakeup =
             (esp_sleep_get_wakeup_causes() & (1UL << ESP_SLEEP_WAKEUP_EXT0)) != 0;
         if (esp_reset_reason() != ESP_RST_POWERON && !ext0_wakeup)
@@ -160,6 +206,7 @@ private:
     }
 
     void ConfigureWakeAndPowerOff() {
+        s_standby_sleep = false;
         DollPower::HoldOffState(io_expander_);
         // 按住关机时先关闭外设，连续松开 100 毫秒后再开启高电平唤醒。
         int released_samples = 0;
@@ -179,10 +226,91 @@ private:
         esp_deep_sleep_start();
     }
 
-    void Shutdown() {
-        // 先摘掉待机定时器：它的析构只停表不唤醒，避免关机动画途中被点亮屏幕。
-        power_save_timer_.reset();
-        Application::GetInstance().PrepareForShutdown();
+    uint64_t WaitForStandbyWakeInputs(bool motion_wakeup) {
+        constexpr int kIdleSamples = 6;  // 20 ms 间隔的 6 次采样覆盖完整 100 ms。
+        const gpio_num_t pins[] = {TOUCH_1_GPIO, TOUCH_2_GPIO, IMU_INT1_GPIO};
+        const int pin_count = motion_wakeup ? 3 : 2;
+        int released_samples[3] = {};
+        int button_released_samples = 0;
+        uint64_t ready_mask = 0;
+        uint64_t wanted_mask = (1ULL << TOUCH_1_GPIO) | (1ULL << TOUCH_2_GPIO);
+        if (motion_wakeup)
+            wanted_mask |= 1ULL << IMU_INT1_GPIO;
+        // 必须连续空闲 100 ms。传感器异常最多等待 2 s，电源键则始终等待松开。
+        for (int attempt = 0; attempt < 100 || button_released_samples < kIdleSamples; ++attempt) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            button_released_samples =
+                rtc_gpio_get_level(BOOT_BUTTON_GPIO) != POWER_BUTTON_ACTIVE_LEVEL
+                    ? button_released_samples + 1
+                    : 0;
+            ready_mask = 0;
+            for (int i = 0; i < pin_count; ++i) {
+                const auto pin = pins[i];
+                const bool released = rtc_gpio_get_level(pin) != 0;
+                released_samples[i] = released ? released_samples[i] + 1 : 0;
+                if (released_samples[i] >= kIdleSamples)
+                    ready_mask |= 1ULL << pin;
+                if (!released && pin == IMU_INT1_GPIO && motion_wakeup && imu_ &&
+                    !imu_->ClearMotionWake()) {
+                    imu_->Stop();
+                    wanted_mask &= ~(1ULL << IMU_INT1_GPIO);
+                    motion_wakeup = false;
+                }
+            }
+            ready_mask &= wanted_mask;
+            if (ready_mask == wanted_mask && button_released_samples >= kIdleSamples)
+                break;
+        }
+        const auto blocked_mask = wanted_mask & ~ready_mask;
+        if (blocked_mask) {
+            ESP_LOGW(TAG, "唤醒输入未恢复空闲，本次禁用 GPIO mask=0x%llx，保留电源键及其他正常输入",
+                     static_cast<unsigned long long>(blocked_mask));
+        }
+        if (motion_wakeup && !(ready_mask & (1ULL << IMU_INT1_GPIO)) && imu_)
+            imu_->Stop();
+        ESP_LOGI(TAG, "入睡前电平：KEY=%d TOUCH1=%d TOUCH2=%d IMU=%d，EXT1=0x%llx",
+                 rtc_gpio_get_level(BOOT_BUTTON_GPIO), rtc_gpio_get_level(TOUCH_1_GPIO),
+                 rtc_gpio_get_level(TOUCH_2_GPIO), rtc_gpio_get_level(IMU_INT1_GPIO),
+                 static_cast<unsigned long long>(ready_mask));
+        return ready_mask;
+    }
+
+    void ConfigureWakeAndStandby() {
+        // 先切换电源及信号状态，保留 I2C；所有电源扰动结束后再启用运动中断。
+        DollPower::PrepareSleepState(io_expander_, true);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        const bool motion_wakeup = imu_ && imu_->EnableMotionWake();
+        ESP_ERROR_CHECK(esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL));
+        ESP_ERROR_CHECK(rtc_gpio_init(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(rtc_gpio_set_direction(BOOT_BUTTON_GPIO, RTC_GPIO_MODE_INPUT_ONLY));
+        ESP_ERROR_CHECK(rtc_gpio_pullup_dis(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(rtc_gpio_pulldown_en(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(BOOT_BUTTON_GPIO, POWER_BUTTON_ACTIVE_LEVEL));
+
+        for (auto pin : {TOUCH_1_GPIO, TOUCH_2_GPIO, IMU_INT1_GPIO}) {
+            ESP_ERROR_CHECK(rtc_gpio_init(pin));
+            ESP_ERROR_CHECK(rtc_gpio_set_direction(pin, RTC_GPIO_MODE_INPUT_ONLY));
+            ESP_ERROR_CHECK(rtc_gpio_pullup_dis(pin));
+            ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(pin));
+        }
+        const auto wake_mask = WaitForStandbyWakeInputs(motion_wakeup);
+        DollPower::HoldSleepBus(true);
+        if (wake_mask)
+            ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(wake_mask, ESP_EXT1_WAKEUP_ANY_LOW));
+        s_standby_sleep = true;
+        s_standby_wake_mask = wake_mask | (1ULL << BOOT_BUTTON_GPIO);
+        s_sleep_started_us = esp_rtc_get_time_us();
+        ESP_LOGI(TAG, "进入深度休眠：电源键 GPIO8，外设唤醒 GPIO mask=0x%llx",
+                 static_cast<unsigned long long>(wake_mask));
+        esp_deep_sleep_start();
+    }
+
+    void Shutdown(bool standby = false) {
+        standby_sleep_ = standby;
+        // 保留定时器对象到深睡，避免与尚未返回的 esp_timer 回调发生析构竞争。
+        if (power_save_timer_)
+            power_save_timer_->SetEnabled(false);
+        Application::GetInstance().PrepareForShutdown(standby ? "sleep" : "shutdown");
         esp_timer_stop(touch_timer_);
         esp_timer_stop(battery_timer_);
         static_cast<GpioLed*>(GetLed())->TurnOff();
@@ -205,7 +333,10 @@ private:
                                 self->display_->SetScreenEnabled(false);
                                 ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0));
                                 ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0));
-                                self->ConfigureWakeAndPowerOff();
+                                if (self->standby_sleep_)
+                                    self->ConfigureWakeAndStandby();
+                                else
+                                    self->ConfigureWakeAndPowerOff();
                             },
                             "doll_poweroff", 4096, this, 5, nullptr) == pdPASS
                             ? ESP_OK
@@ -500,35 +631,51 @@ private:
         ESP_ERROR_CHECK(esp_timer_start_periodic(battery_timer_, BATTERY_READ_INTERVAL_MS * 1000LL));
     }
 
-    // 默认 3 分钟无交互熄屏，不自动关机（关机仍由 3 秒长按触发）。
+    // 默认 3 分钟无交互熄屏并深睡，手动关机仍由 3 秒长按触发。
     // 实际值以 NVS 为准（MQTT/网页可改），180 秒只是键缺失时的兜底。
-    // cpu_max_freq 传 -1：本档只切屏幕与背光，不改 CPU 频率，也不关唤醒词。
     void InitializePowerSaveTimer() {
         power_save_timer_ = std::make_unique<PowerSaveTimer>(-1, 180, -1);
         power_save_timer_->OnEnterSleepMode([this]() {
-            if (shutting_down_ || display_ == nullptr)
+            if (shutting_down_)
                 return;
-            ESP_LOGI(TAG, "空闲熄屏，关闭背光与动画");
-            // 画面先消失，背光再淡出；总量级 40 mA 的待机收益主要来自这一句。
-            display_->SetPowerSaveMode(true);
-            GetBacklight()->SetBrightness(0);
+            const auto generation = ++sleep_request_generation_;
+            // 回调运行在 esp_timer 任务，应用状态及收尾入口交给主循环。
+            Application::GetInstance().Schedule([this, generation]() {
+                if (shutting_down_ || generation != sleep_request_generation_.load())
+                    return;
+                const int timeout = power_save_timer_->GetSleepTimeoutMinutes();
+                // 活动可能恰好发生在定时器判定到期、调用本回调之前。
+                // 再核对真实时间，避免该次活动被新请求的代次覆盖。
+                if (timeout <= 0 ||
+                    esp_timer_get_time() - last_user_activity_us_.load() <
+                        timeout * 60 * 1000000LL ||
+                    !Application::GetInstance().CanEnterSleepMode()) {
+                    power_save_timer_->WakeUp();
+                    return;
+                }
+                if (!shutting_down_.exchange(true)) {
+                    ESP_LOGI(TAG, "空闲超时，关闭屏幕并准备深度休眠");
+                    Shutdown(true);
+                }
+            });
         });
         power_save_timer_->OnExitSleepMode([this]() {
-            if (shutting_down_ || display_ == nullptr)
-                return;
-            ESP_LOGI(TAG, "唤醒亮屏");
-            // 先整帧重绘再亮背光，避免唤醒瞬间闪出熄屏前的旧画面。
-            display_->SetPowerSaveMode(false);
-            GetBacklight()->RestoreBrightness();
+            // 新活动或禁用超时会使已排队、尚未提交的休眠请求失效。
+            ++sleep_request_generation_;
         });
         power_save_timer_->SetEnabled(true);
     }
 
-    // 触摸、摇晃、按键都算用户活动：重置倒计时并立即退出熄屏档。
+    // 触摸、摇晃、按键都算用户活动；传感器回调不能直接操作定时器对象。
     void NotifyUserActivity() {
-        if (power_save_timer_ != nullptr) {
-            power_save_timer_->WakeUp();
-        }
+        if (shutting_down_)
+            return;
+        last_user_activity_us_ = esp_timer_get_time();
+        ++sleep_request_generation_;
+        Application::GetInstance().Schedule([this]() {
+            if (!shutting_down_ && power_save_timer_)
+                power_save_timer_->WakeUp();
+        });
     }
 
     // 读取电池电压(mV)
@@ -598,6 +745,27 @@ public:
     AiDualEyedDollBoard()
         : DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ML307_DTR_PIN, DEFAULT_NETWORK_TYPE) {
         ESP_LOGI(TAG, "Initializing AiDualEyedDoll Board");
+        const auto wakeup_causes = esp_sleep_get_wakeup_causes();
+        wake_report_.reset_reason = esp_reset_reason();
+        wake_report_.was_standby = s_standby_sleep;
+        wake_report_.causes = wakeup_causes;
+        wake_report_.gpio_mask = esp_sleep_get_ext1_wakeup_status();
+        if (s_standby_sleep) {
+            wake_report_.armed_mask = s_standby_wake_mask;
+            if (wake_report_.reset_reason == ESP_RST_DEEPSLEEP && s_sleep_started_us)
+                wake_report_.sleep_duration_us = esp_rtc_get_time_us() - s_sleep_started_us;
+        }
+        wake_report_pending_ = true;
+        LogWakeupReport();
+        standby_wakeup_ =
+            esp_reset_reason() == ESP_RST_DEEPSLEEP && s_standby_sleep &&
+            (wakeup_causes & ((1UL << ESP_SLEEP_WAKEUP_EXT0) | (1UL << ESP_SLEEP_WAKEUP_EXT1)));
+        s_standby_sleep = false;
+        if (standby_wakeup_) {
+            ESP_LOGI(TAG, "深度休眠唤醒：causes=0x%lx, GPIO mask=0x%llx，直接恢复运行",
+                     static_cast<unsigned long>(wakeup_causes),
+                     static_cast<unsigned long long>(esp_sleep_get_ext1_wakeup_status()));
+        }
         DollPower::RestoreSafeState();
         InitializeI2c();
         InitializeTca9554();

@@ -13,6 +13,10 @@ public:
     ~Lsm6ds3trC();
     bool Start();
     void Stop();
+    // 停止主机轮询，改用低功耗加速度检测，INT1 低有效、锁存直至读取源寄存器。
+    bool EnableMotionWake();
+    bool ClearMotionWake();
+
 private:
     static void TaskEntry(void* arg);
     void Run();
@@ -24,4 +28,5 @@ private:
     void* context_ = nullptr;
     TaskHandle_t task_ = nullptr;
     SemaphoreHandle_t stopped_ = nullptr;
+    bool initialized_ = false;
 };

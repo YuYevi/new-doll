@@ -8,8 +8,14 @@ constexpr char kTag[] = "DollImu";
 constexpr uint8_t kWhoAmI = 0x0f;
 constexpr uint8_t kCtrl1Xl = 0x10;
 constexpr uint8_t kCtrl3C = 0x12;
+constexpr uint8_t kCtrl6C = 0x15;
+constexpr uint8_t kWakeUpSrc = 0x1b;
 constexpr uint8_t kStatusReg = 0x1e;
 constexpr uint8_t kOutXLXl = 0x28;
+constexpr uint8_t kTapCfg = 0x58;
+constexpr uint8_t kWakeUpThs = 0x5b;
+constexpr uint8_t kWakeUpDur = 0x5c;
+constexpr uint8_t kMd1Cfg = 0x5e;
 constexpr uint8_t kChipId = 0x6a;
 constexpr int kTimeoutMs = 100;
 constexpr int kCountsPerG = 16384; // +/-2 g full scale.
@@ -61,9 +67,17 @@ bool Lsm6ds3trC::Start() {
                  IMU_I2C_ADDRESS, esp_err_to_name(read_err), id, kChipId);
         return false;
     }
-    // BDU and register increment; 52 Hz, +/-2 g accelerometer. Gyro remains off.
-    const auto ctrl_err = Write(kCtrl3C, 0x44);
-    const auto accel_err = ctrl_err == ESP_OK ? Write(kCtrl1Xl, 0x30) : ctrl_err;
+    initialized_ = true;
+    // 清除待机中断配置，恢复 BDU、自增和 52 Hz、+/-2 g。陀螺仪保持关闭。
+    auto accel_err = Write(kMd1Cfg, 0x00);
+    if (accel_err == ESP_OK)
+        accel_err = Write(kTapCfg, 0x00);
+    if (accel_err == ESP_OK)
+        accel_err = Write(kCtrl6C, 0x00);
+    if (accel_err == ESP_OK)
+        accel_err = Write(kCtrl3C, 0x44);
+    if (accel_err == ESP_OK)
+        accel_err = Write(kCtrl1Xl, 0x30);
     if (accel_err != ESP_OK) {
         ESP_LOGW(kTag, "IMU configuration failed: %s", esp_err_to_name(accel_err));
         return false;
@@ -79,12 +93,64 @@ bool Lsm6ds3trC::Start() {
     return true;
 }
 void Lsm6ds3trC::Stop() {
-    if (!task_) return;
-    xTaskNotifyGive(task_);
-    xSemaphoreTake(stopped_, portMAX_DELAY);
-    task_ = nullptr;
+    if (task_) {
+        xTaskNotifyGive(task_);
+        xSemaphoreTake(stopped_, portMAX_DELAY);
+        task_ = nullptr;
+    }
+    if (!initialized_)
+        return;
+    Write(kMd1Cfg, 0x00);
     const auto err = Write(kCtrl1Xl, 0x00);
     if (err != ESP_OK) ESP_LOGW(kTag, "IMU power down failed: %s", esp_err_to_name(err));
+}
+
+bool Lsm6ds3trC::EnableMotionWake() {
+    Stop();
+    if (!initialized_)
+        return false;
+    // S3 的 EXT1 引脚必须使用同一有效电平，与两路低有效触摸一致。
+    // CTRL3_C: H_LACTIVE + BDU + IF_INC，INT1 使用推挽输出。
+    auto err = Write(kCtrl3C, 0x64);
+    if (err == ESP_OK)
+        err = Write(kCtrl6C, 0x10);  // XL_HM_MODE：低功耗。
+    if (err == ESP_OK)
+        err = Write(kTapCfg, 0x81);  // INTERRUPTS_ENABLE + LIR。
+    if (err == ESP_OK)
+        err = Write(kWakeUpThs, IMU_WAKE_THRESHOLD);
+    if (err == ESP_OK)
+        err = Write(kWakeUpDur, 0x20);  // 超阈值持续 1 个 ODR 周期。
+    if (err == ESP_OK)
+        err = Write(kCtrl1Xl, 0x20);  // 26 Hz、+/-2 g，陀螺仪关闭。
+    if (err == ESP_OK) {
+        // 等待斜率滤波器稳定，清除配置过程产生的锁存事件后再路由 INT1。
+        vTaskDelay(pdMS_TO_TICKS(160));
+        uint8_t source = 0;
+        err = Read(kWakeUpSrc, &source, 1);
+    }
+    if (err == ESP_OK)
+        err = Write(kMd1Cfg, 0x20);  // INT1_WU。
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Motion wake configuration failed: %s", esp_err_to_name(err));
+        Stop();
+        return false;
+    }
+    ESP_LOGI(kTag, "Motion wake armed: 26 Hz, threshold=%d/64 FS, INT1 active low",
+             IMU_WAKE_THRESHOLD);
+    return true;
+}
+
+bool Lsm6ds3trC::ClearMotionWake() {
+    if (!initialized_)
+        return false;
+    uint8_t source = 0;
+    const auto err = Read(kWakeUpSrc, &source, 1);
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Clear motion wake failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    ESP_LOGI(kTag, "Cleared pending motion wake: WAKE_UP_SRC=0x%02x", source);
+    return true;
 }
 void Lsm6ds3trC::TaskEntry(void* arg) {
     static_cast<Lsm6ds3trC*>(arg)->Run();

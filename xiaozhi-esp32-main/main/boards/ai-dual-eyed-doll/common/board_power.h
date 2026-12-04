@@ -57,16 +57,34 @@ inline void EnablePeripherals(esp_io_expander_handle_t expander, bool cellular) 
     ESP_ERROR_CHECK(gpio_set_level(BUILTIN_LED_GPIO, 1));
 }
 
-inline void HoldOffState(esp_io_expander_handle_t expander) {
+inline void PrepareSleepState(esp_io_expander_handle_t expander, bool standby) {
     for (auto pin : kSignalOutputs) DollGpio::Hold(pin, true, 0);
-    for (auto pin : kSignalInputs) DollGpio::Hold(pin, false);
+    for (auto pin : kSignalInputs) {
+        // 唤醒输入交给 RTC 控制器，不能锁住输入使能/复用状态。
+        if (standby && (pin == TOUCH_1_GPIO || pin == TOUCH_2_GPIO || pin == IMU_INT1_GPIO))
+            continue;
+        DollGpio::Hold(pin, false);
+    }
     // 底板 I2C 必须可用，先关闭扩展器控制的电源，再隔离总线。
     ESP_ERROR_CHECK(esp_io_expander_set_level(expander, IO_EXPANDER_4G_ENABLE, 0));
     ESP_ERROR_CHECK(esp_io_expander_set_level(expander, IO_EXPANDER_LCD_ENABLE, 1));
-    // 最后关闭触摸、IMU 电源，并保持功放、背光和运行灯关闭。
-    for (const auto& control : kControls) DollGpio::Hold(control.pin, true, control.off_level);
-    DollGpio::Hold(I2C_SDA_IO, true, 0);
-    DollGpio::Hold(I2C_SCL_IO, true, 0);
+    // 自动休眠保留触摸、IMU 电源；手动关机才切断这路供电。
+    for (const auto& control : kControls) {
+        const int level =
+            standby && control.pin == POWER_EN2_GPIO ? POWER_EN2_ACTIVE_LEVEL : control.off_level;
+        DollGpio::Hold(control.pin, true, level);
+    }
+}
+
+inline void HoldSleepBus(bool standby) {
+    // IMU 清除锁存事件后再隔离 I2C；外设仍带电时不拉低带上拉的总线。
+    DollGpio::Hold(I2C_SDA_IO, !standby, 0);
+    DollGpio::Hold(I2C_SCL_IO, !standby, 0);
     gpio_deep_sleep_hold_en();
+}
+
+inline void HoldOffState(esp_io_expander_handle_t expander) {
+    PrepareSleepState(expander, false);
+    HoldSleepBus(false);
 }
 } // DollPower 命名空间

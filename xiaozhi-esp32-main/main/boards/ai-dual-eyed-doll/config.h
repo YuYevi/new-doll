@@ -77,7 +77,8 @@
 
 // LSM6DS3TR-C：共享 GPIO6/7 I2C 总线，使用加速度轮询检测摇动。
 #define IMU_I2C_ADDRESS 0x6B
-#define IMU_INT1_GPIO GPIO_NUM_15  // 中断输出，保持为输入。
+#define IMU_INT1_GPIO GPIO_NUM_15  // 深睡时使用低有效、锁存的运动中断。
+#define IMU_WAKE_THRESHOLD 8       // +/-2 g 下为 8/64 FS，即 250 mg。
 #define IMU_SAMPLE_MS 20
 #define IMU_SHAKE_THRESHOLD_MG 650
 #define IMU_SHAKE_PEAKS 3
