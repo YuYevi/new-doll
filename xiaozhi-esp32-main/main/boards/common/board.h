@@ -95,6 +95,12 @@ public:
     virtual std::string GetSystemInfoJson();
     static const char* ResetReasonName(esp_reset_reason_t reason);
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
+    // 空闲熄屏超时（分钟）：0 = 永不息屏。板卡不支持时返回 -1 / false。
+    virtual int GetScreenTimeoutMinutes() { return -1; }
+    virtual bool SetScreenTimeoutMinutes(int minutes) {
+        (void)minutes;
+        return false;
+    }
     virtual std::string GetBoardJson() = 0;
     virtual std::string GetDeviceStatusJson() = 0;
     virtual bool EnterBleBindMode(BleSetupMode setup_mode = BleSetupMode::BIND_ONLY) {

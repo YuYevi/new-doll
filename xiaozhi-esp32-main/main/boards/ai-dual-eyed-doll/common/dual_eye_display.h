@@ -9,6 +9,7 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -59,6 +60,7 @@ private:
     void CompleteAnimation();
     void SetNormalEmotion(const char* emotion);
     bool SelectAnimation(const char* emotion);
+    TickType_t FrameInterval() const;
     bool RenderFrame(uint16_t frame_index);
     bool RenderEyeFrame(const uint8_t* stream, size_t stream_size, uint16_t frame_index,
                         uint8_t* state);
@@ -87,7 +89,10 @@ private:
     SemaphoreHandle_t flush_done_ = nullptr;
     bool flush_pending_ = false;
     bool ready_ = false;
-    bool screen_enabled_ = false;
+    // 动画任务据此决定是否停摆，必须可跨任务无锁读取。
+    std::atomic<bool> screen_enabled_{false};
+    // 省电档的帧率百分比：100 = 按资源自身 fps 播放。
+    std::atomic<uint8_t> frame_rate_percent_{100};
     const char* current_emotion_ = nullptr;
     char requested_emotion_[13] = "calm";
     PlaybackMode playback_mode_ = PlaybackMode::kNormal;

@@ -22,6 +22,11 @@ public:
     void OnShutdownRequest(std::function<void()> callback);
     // Reset the idle countdown and shutdown request, and exit sleep mode if active.
     void WakeUp();
+    // 空闲熄屏超时（分钟）：0 = 永不息屏，1–1440 = 分钟。
+    // 与网页配置共用 wifi/sleep_mode 与 wifi/sleep_dim_min，写入后立即生效。
+    bool SetSleepTimeoutMinutes(int minutes);
+    // 当前生效值（分钟），0 表示永不熄屏。
+    int GetSleepTimeoutMinutes() const;
 
 private:
     void PowerSaveCheck();

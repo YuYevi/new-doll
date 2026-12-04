@@ -110,7 +110,16 @@ void PowerSaveTimer::PowerSaveCheck() {
     }
 
     auto& app = Application::GetInstance();
-    if (!in_sleep_mode_ && !app.CanEnterSleepMode()) {
+    const bool can_enter_sleep = app.CanEnterSleepMode();
+    if (in_sleep_mode_ && !can_enter_sleep) {
+        // 设备重新忙起来（语音唤醒、按键、对话开始）时必须退出省电档，
+        // 否则屏幕会一直黑着，直到用户再摸一次。
+        ESP_LOGI(TAG, "Activity detected, leaving power save mode");
+        WakeUp();
+        ticks_ = 0;
+        return;
+    }
+    if (!in_sleep_mode_ && !can_enter_sleep) {
         if (ticks_ > 0) {
             ESP_LOGI(TAG, "Activity detected, power save timer reset");
         }
@@ -163,6 +172,29 @@ void PowerSaveTimer::WakeUp() {
     ticks_ = 0;
     shutdown_requested_ = false;
     ExitSleepMode();
+}
+
+bool PowerSaveTimer::SetSleepTimeoutMinutes(int minutes) {
+    if (minutes < 0 || minutes > 1440) {
+        return false;
+    }
+    // 与网页配置复用同一组键，避免两套超时设置互相覆盖。
+    // sleep_mode 一并打开：否则 ApplySettings() 会直接把两步都禁用。
+    Settings settings("wifi", true);
+    settings.SetBool("sleep_mode", true);
+    settings.SetInt("sleep_dim_min", minutes);
+    // 立即套用，不等下一个 1 秒轮询。
+    ApplySettings();
+    ESP_LOGI(TAG, "Screen timeout set to %d min", minutes);
+    return true;
+}
+
+int PowerSaveTimer::GetSleepTimeoutMinutes() const {
+    if (seconds_to_sleep_ < 0) {
+        return 0;
+    }
+    // 向上取整：181 秒仍按 4 分钟报告，不会显示成 3 分钟却晚熄屏。
+    return (seconds_to_sleep_ + 59) / 60;
 }
 
 void PowerSaveTimer::ExitSleepMode() {

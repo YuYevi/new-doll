@@ -105,6 +105,12 @@ cJSON* BuildDeviceInfo() {
     complete = (codec != nullptr ? cJSON_AddNumberToObject(info, "volume", codec->output_volume())
                                  : cJSON_AddNullToObject(info, "volume")) != nullptr &&
                complete;
+    // 0 表示永不息屏；不支持空闲熄屏的板卡给 null。
+    const int screen_timeout = board.GetScreenTimeoutMinutes();
+    complete = (screen_timeout >= 0
+                    ? cJSON_AddNumberToObject(info, "screen_timeout_minutes", screen_timeout)
+                    : cJSON_AddNullToObject(info, "screen_timeout_minutes")) != nullptr &&
+               complete;
     int battery_level = 0;
     bool charging = false;
     bool discharging = false;
@@ -588,6 +594,29 @@ void MqttControl::HandleCommand(const std::string& payload) {
                     } else {
                         backlight->SetBrightness(static_cast<uint8_t>(percentage), true);
                     }
+                }
+            }
+        } else if (std::strcmp(method->valuestring, "set_screen_timeout") == 0) {
+            // 空闲熄屏超时：minutes = 0 表示永不息屏，1–1440 表示分钟数。
+            const cJSON* params = cJSON_GetObjectItemCaseSensitive(command, "params");
+            const cJSON* minutes = cJSON_GetObjectItemCaseSensitive(params, "minutes");
+            const bool integer_minutes =
+                cJSON_IsNumber(minutes) && std::isfinite(minutes->valuedouble) &&
+                minutes->valuedouble == static_cast<double>(minutes->valueint);
+            if (!cJSON_IsObject(params) || !integer_minutes) {
+                reason = "invalid_params";
+            } else if (minutes->valueint < 0 || minutes->valueint > 1440) {
+                reason = "invalid_params";
+            } else if (!Board::GetInstance().SetScreenTimeoutMinutes(minutes->valueint)) {
+                reason = "screen_timeout_unsupported";
+            } else {
+                cJSON* result = cJSON_CreateObject();
+                if (result == nullptr ||
+                    cJSON_AddNumberToObject(result, "screen_timeout_minutes", minutes->valueint) ==
+                        nullptr ||
+                    !cJSON_AddItemToObject(ack, "result", result)) {
+                    cJSON_Delete(result);
+                    reason = "result_build_failed";
                 }
             }
         } else if (std::strcmp(method->valuestring, "unbind") == 0) {

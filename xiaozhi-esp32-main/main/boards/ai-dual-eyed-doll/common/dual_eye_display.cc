@@ -18,7 +18,7 @@
 #define ANIMATION_MAGIC "DEYEANIM"
 #define ANIMATION_VERSION 1
 #define ANIMATION_MAX_COUNT 14
-#define ANIMATION_FRAME_INTERVAL_MS 40
+#define ANIMATION_FRAME_INTERVAL_MS 40  // 仅作 fps 缺失时的兜底与开屏同步等待
 
 // 双眼动画文件的表结构格式。
 #pragma pack(push, 1)
@@ -414,13 +414,43 @@ void DualEyeDisplay::AnimationTaskEntry(void* arg) {
     static_cast<DualEyeDisplay*>(arg)->AnimationTask();
 }
 
+TickType_t DualEyeDisplay::FrameInterval() const {
+    // 资源包自带 fps（历史包统一 25）。旧代码固定 40 ms，把 fps 字段白白浪费了。
+    const uint16_t fps = (animation_ != nullptr && animation_->fps != 0) ? animation_->fps : 25;
+    uint32_t interval_ms = 1000u / fps;
+    const uint8_t percent = frame_rate_percent_.load(std::memory_order_relaxed);
+    if (percent > 0 && percent < 100) {
+        interval_ms = interval_ms * 100u / percent;
+    }
+    // 资源异常时不至于把任务拖成狂刷或长睡。
+    if (interval_ms < 20) interval_ms = 20;
+    if (interval_ms > 200) interval_ms = 200;
+    return pdMS_TO_TICKS(interval_ms);
+}
+
 void DualEyeDisplay::AnimationTask() {
-    const TickType_t tick_interval = pdMS_TO_TICKS(ANIMATION_FRAME_INTERVAL_MS);
     TickType_t last_frame_start = xTaskGetTickCount();
     TickType_t deadline_base = last_frame_start;
-    TickType_t frame_interval = tick_interval;
+    TickType_t frame_interval = pdMS_TO_TICKS(ANIMATION_FRAME_INTERVAL_MS);
     while (true) {
-        // 目标是帧起始时间间隔为 40ms，并计入解码和 DMA 耗时。
+        // 熄屏期间不渲染也不空转：阻塞到 SetScreenEnabled() 通知，
+        // 500 ms 仅作通知丢失时的兜底，正常路径不会周期性唤醒。
+        if (!screen_enabled_.load(std::memory_order_acquire)) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+            deadline_base = xTaskGetTickCount();
+            last_frame_start = deadline_base;
+            continue;
+        }
+        // 帧间隔取决于当前动画，必须在锁内取，避免与切换动画竞态。
+        if (!Lock(20)) {
+            vTaskDelay(pdMS_TO_TICKS(ANIMATION_FRAME_INTERVAL_MS));
+            deadline_base = xTaskGetTickCount();
+            continue;
+        }
+        const TickType_t tick_interval = FrameInterval();
+        Unlock();
+
+        // 目标是帧起始时间间隔等于 tick_interval，并计入解码和 DMA 耗时。
         // 超时后重新计算基准，不立即补发积压帧。
         vTaskDelayUntil(&deadline_base, tick_interval);
         if (!Lock(20)) {
@@ -429,7 +459,7 @@ void DualEyeDisplay::AnimationTask() {
         }
         const TickType_t iteration_start = xTaskGetTickCount();
         deadline_base = iteration_start;
-        if (screen_enabled_ && animation_ != nullptr) {
+        if (screen_enabled_.load(std::memory_order_relaxed) && animation_ != nullptr) {
             const bool frame_due = static_cast<TickType_t>(xTaskGetTickCount() -
                                                           last_frame_start) >= frame_interval;
             // 被打断的开机动画保持待播放状态，并从第 0 帧重新开始。
@@ -440,14 +470,15 @@ void DualEyeDisplay::AnimationTask() {
                 memset(left_state_, 0, EYE_BYTES);
                 memset(right_state_, 0, EYE_BYTES);
             }
-            // 即使低电量帧的保持时间更长，也要每 40ms 轮询一次状态。
+            // 即使低电量帧的保持时间更长，也要每个 tick 轮询一次状态。
             UpdatePlayback();
             if (animation_ != nullptr && (animation_frame_ == 0 || frame_due)) {
                 const TickType_t frame_start = xTaskGetTickCount();
                 if (RenderFrame(animation_frame_)) {
                     ++animation_frame_;
                     last_frame_start = frame_start;
-                    frame_interval = tick_interval;
+                    // 动画可能在本帧渲染期间切换，按新动画重算下一帧间隔。
+                    frame_interval = FrameInterval();
                     if (playback_mode_ == PlaybackMode::kBattery) {
                         const TickType_t battery_interval =
                             pdMS_TO_TICKS(3000) / animation_->frame_count;
@@ -585,7 +616,8 @@ void DualEyeDisplay::SetSetupMode(bool active, bool is_wifi) {
 bool DualEyeDisplay::ShowReaction(const char* emotion) {
     if (!Lock()) return false;
     // 一轮反应完成前拒绝新请求，避免重复触摸打断动画或堆积提示音。
-    const bool accepted = ready_ && screen_enabled_ && FindAnimation(emotion) != nullptr &&
+    const bool accepted = ready_ && screen_enabled_.load(std::memory_order_relaxed) &&
+                          FindAnimation(emotion) != nullptr &&
                           playback_mode_ != PlaybackMode::kReaction && !reaction_pending_ &&
                           reaction_emotion_[0] == '\0';
     if (accepted) {
@@ -653,7 +685,7 @@ bool DualEyeDisplay::SetScreenEnabled(bool enabled) {
         return false;
     }
     // 在两个屏幕的开启显示命令均成功前，保持动画任务暂停。
-    screen_enabled_ = false;
+    screen_enabled_.store(false, std::memory_order_release);
     const auto left_error = esp_lcd_panel_disp_on_off(left_panel_, enabled);
     const auto right_error = esp_lcd_panel_disp_on_off(right_panel_, enabled);
     if (left_error != ESP_OK || right_error != ESP_OK) {
@@ -664,14 +696,38 @@ bool DualEyeDisplay::SetScreenEnabled(bool enabled) {
         return false;
     }
     if (enabled) {
-        // 先让控制器扫描一帧完整有效的画面，再点亮背光。
-        vTaskDelay(pdMS_TO_TICKS(ANIMATION_FRAME_INTERVAL_MS));
-        screen_enabled_ = true;
+        // 熄屏期间动画不再刷新，GRAM 与差分状态都已过期。
+        // 清零后从当前动画首帧整帧重绘，避免唤醒瞬间闪出旧画面。
+        memset(left_state_, 0, EYE_BYTES);
+        memset(right_state_, 0, EYE_BYTES);
+        animation_frame_ = 0;
+        bool first_frame_ready = false;
+        if (animation_ != nullptr) {
+            first_frame_ready = RenderFrame(0);
+            if (first_frame_ready) {
+                animation_frame_ = 1;
+            } else {
+                ESP_LOGW(TAG, "唤醒首帧渲染失败，交给动画任务重试");
+            }
+        }
+        // 渲染成功说明像素已进 GRAM，只需等控制器扫完一帧；失败则保守等待。
+        vTaskDelay(pdMS_TO_TICKS(first_frame_ready ? 10 : ANIMATION_FRAME_INTERVAL_MS));
+        screen_enabled_.store(true, std::memory_order_release);
         ESP_LOGI(TAG, "双眼首帧已完成，显示已开启");
+    } else {
+        ESP_LOGI(TAG, "双眼显示已关闭，动画任务转入等待");
+    }
+    // 开屏立即出画，关屏立即停摆：两种情况都叫醒动画任务。
+    if (animation_task_ != nullptr) {
+        xTaskNotifyGive(animation_task_);
     }
     return true;
 }
 
 void DualEyeDisplay::SetPowerSaveMode(bool on) {
+    // 省电档统一走 60% 帧率；正常档回到资源自身 fps。
+    // 关屏时动画任务本就停摆，这个系数是为"只降帧不关屏"的档位预留的，
+    // 一旦后续把省电策略改成调暗背光而非熄屏，这里无需再改显示层。
+    frame_rate_percent_.store(on ? 60 : 100, std::memory_order_relaxed);
     SetScreenEnabled(!on);
 }

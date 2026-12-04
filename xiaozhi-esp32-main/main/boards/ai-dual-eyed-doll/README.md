@@ -72,18 +72,20 @@
 | `device/<MAC>/telemetry` | 每次连接完成后的设备信息 | QoS 1，不保留 |
 | `device/<MAC>/status` | 上下线状态及异常断线遗嘱 | QoS 1，保留 |
 
-设备信息包含 `mac_address`、`uuid`、`version`、`imei`、`iccid`、`brightness`、`volume`、`battery_level`。IMEI／ICCID 保持字符串以保留前导零，Wi-Fi 模式下为空字符串；无背光、音频或电池能力时，对应数值为 `null`。与参考工程一致，不增加固定周期上报；`device_info` 命令通过 ACK 的 `result` 返回当前信息。
+设备信息包含 `mac_address`、`uuid`、`version`、`imei`、`iccid`、`brightness`、`volume`、`battery_level`、`screen_timeout_minutes`。IMEI／ICCID 保持字符串以保留前导零，Wi-Fi 模式下为空字符串；无背光、音频或电池能力时，对应数值为 `null`。`screen_timeout_minutes` 为当前空闲熄屏时长（分钟），0 表示永不息屏。与参考工程一致，不增加固定周期上报；`device_info` 命令通过 ACK 的 `result` 返回当前信息。
 
 命令示例：
 
 ```json
 {"msgId":"volume-1","method":"set_volume","params":{"value":60}}
+{"msgId":"screen-1","method":"set_screen_timeout","params":{"minutes":3}}
 ```
 
-支持 `set_volume`、`set_brightness`、`device_info`、`unbind`。音量／亮度数值截去小数并限制到 0–100；缺少参数、非数字和不支持的命令返回失败。ACK 保留 `msgId`、`method`，例如：
+支持 `set_volume`、`set_brightness`、`set_screen_timeout`、`device_info`、`unbind`。音量／亮度数值截去小数并限制到 0–100；`set_screen_timeout` 的 `minutes` 必须是 0–1440 的整数，0 表示永不息屏；缺少参数、非数字、小数、越界和不支持的命令返回失败。ACK 保留 `msgId`、`method`，例如：
 
 ```json
 {"msgId":"volume-1","method":"set_volume","result":{"volume":60},"status":"success"}
+{"msgId":"screen-1","method":"set_screen_timeout","result":{"screen_timeout_minutes":3},"status":"success"}
 {"msgId":"bad-1","method":"set_volume","status":"failed","reason":"invalid_params"}
 ```
 
@@ -105,6 +107,12 @@ HTTP 认证、AT 命令、发布和 PUBACK 等待均在独立工作任务执行�
 冷上电和深睡唤醒均检查按键是否持续按下 3 秒，提前松开会保持关机。软件重启直接启动，便于切换网络后自动恢复。开机长按必须先松开，再次长按才能触发关机，避免开机后立即关机。
 
 关机停止蓝牙、网络重试、音频、触摸和 IMU，关闭背光和运行灯；隔离 SPI、音频及 4G 信号后，经 TCA9554 关闭 P6 的 4G 升压、拉高 P7 关闭屏幕，最后关闭 GPIO2 的外设电源并保持相关引脚。按键连续松开 100 毫秒后进入 GPIO8 高电平唤醒的深睡。软件关机为外设断电加 MCU 深睡，核心模组仍有供电。
+
+## 空闲熄屏
+
+默认 3 分钟无操作后熄屏：关闭双眼显示、背光淡出，动画任务同步停摆，不再周期唤醒 CPU。触摸、摇晃、按键或语音唤醒都会立即退出熄屏，先整帧重绘再恢复背光，避免闪出熄屏前的旧画面。熄屏不影响唤醒词监听和 MQTT 控制通道。
+
+时长保存在 NVS `wifi/sleep_dim_min`（分钟），与网页端睡眠设置共用同一组键；0 表示永不息屏。`set_screen_timeout` 写入后立即生效，但不重启空闲计时——例如已静置 5 分钟的设备改成 3 分钟会立刻熄屏。该设置只熄屏，不自动关机，长按电源键 3 秒仍是唯一的关机方式。
 
 底板接线详见 `docs/底板V0.2硬件接口速查.md` 及对应原理图、网表。屏幕及其他外设功能仍需实板验证。
 

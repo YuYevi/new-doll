@@ -13,6 +13,7 @@
 #include "led/gpio_led.h"
 #include "mcp_server.h"
 #include "mqtt_control.h"
+#include "power_save_timer.h"
 #include "system_reset.h"
 
 #include <atomic>
@@ -77,6 +78,7 @@ private:
     std::atomic<int> last_battery_voltage_{0};
     std::atomic<int> last_battery_percentage_{-1};
     std::unique_ptr<Lsm6ds3trC> imu_;
+    std::unique_ptr<PowerSaveTimer> power_save_timer_;
     esp_timer_handle_t battery_timer_ = nullptr;
     esp_timer_handle_t touch_timer_ = nullptr;
     int64_t touch_ready_after_ = 0;
@@ -178,6 +180,8 @@ private:
     }
 
     void Shutdown() {
+        // 先摘掉待机定时器：它的析构只停表不唤醒，避免关机动画途中被点亮屏幕。
+        power_save_timer_.reset();
         Application::GetInstance().PrepareForShutdown();
         esp_timer_stop(touch_timer_);
         esp_timer_stop(battery_timer_);
@@ -223,7 +227,11 @@ private:
     void InitializeButtons() {
         boot_button_ = std::make_unique<Button>(BOOT_BUTTON_GPIO, true, POWER_BUTTON_HOLD_MS);
         power_button_released_ = gpio_get_level(BOOT_BUTTON_GPIO) != POWER_BUTTON_ACTIVE_LEVEL;
-        boot_button_->OnPressDown([this]() { power_press_accepted_ = power_button_released_; });
+        boot_button_->OnPressDown([this]() {
+            power_press_accepted_ = power_button_released_;
+            // 任何一次按下都算活动，按下即亮屏。
+            NotifyUserActivity();
+        });
         boot_button_->OnPressUp([this]() { power_button_released_ = true; });
         boot_button_->OnClick([this]() {
             if (!power_press_accepted_ || shutting_down_)
@@ -331,14 +339,18 @@ private:
 
     static bool OnShake(void* context) {
         auto* board = static_cast<AiDualEyedDollBoard*>(context);
-        return !board->shutting_down_ && board->display_ != nullptr &&
-               board->display_->ShowReaction("vertigo");
+        if (board->shutting_down_ || board->display_ == nullptr)
+            return false;
+        // 摇晃也算用户活动，先退出熄屏档再播反馈动画。
+        board->NotifyUserActivity();
+        return board->display_->ShowReaction("vertigo");
     }
 
     void OnTouch(int index) {
         if (shutting_down_)
             return;
         ESP_LOGI(TAG, "触摸输入 %d", index + 1);
+        NotifyUserActivity();
         if (index == 0)
             PlayTouchReaction("happy", BoardSounds::OGG_SHORT_LAUGH);
         else
@@ -488,6 +500,37 @@ private:
         ESP_ERROR_CHECK(esp_timer_start_periodic(battery_timer_, BATTERY_READ_INTERVAL_MS * 1000LL));
     }
 
+    // 默认 3 分钟无交互熄屏，不自动关机（关机仍由 3 秒长按触发）。
+    // 实际值以 NVS 为准（MQTT/网页可改），180 秒只是键缺失时的兜底。
+    // cpu_max_freq 传 -1：本档只切屏幕与背光，不改 CPU 频率，也不关唤醒词。
+    void InitializePowerSaveTimer() {
+        power_save_timer_ = std::make_unique<PowerSaveTimer>(-1, 180, -1);
+        power_save_timer_->OnEnterSleepMode([this]() {
+            if (shutting_down_ || display_ == nullptr)
+                return;
+            ESP_LOGI(TAG, "空闲熄屏，关闭背光与动画");
+            // 画面先消失，背光再淡出；总量级 40 mA 的待机收益主要来自这一句。
+            display_->SetPowerSaveMode(true);
+            GetBacklight()->SetBrightness(0);
+        });
+        power_save_timer_->OnExitSleepMode([this]() {
+            if (shutting_down_ || display_ == nullptr)
+                return;
+            ESP_LOGI(TAG, "唤醒亮屏");
+            // 先整帧重绘再亮背光，避免唤醒瞬间闪出熄屏前的旧画面。
+            display_->SetPowerSaveMode(false);
+            GetBacklight()->RestoreBrightness();
+        });
+        power_save_timer_->SetEnabled(true);
+    }
+
+    // 触摸、摇晃、按键都算用户活动：重置倒计时并立即退出熄屏档。
+    void NotifyUserActivity() {
+        if (power_save_timer_ != nullptr) {
+            power_save_timer_->WakeUp();
+        }
+    }
+
     // 读取电池电压(mV)
     int ReadBatteryVoltage()
     {
@@ -575,6 +618,7 @@ public:
         InitializeTimer();
         imu_ = std::make_unique<Lsm6ds3trC>(i2c_bus_, OnShake, this);
         imu_->Start();
+        InitializePowerSaveTimer();
 
         if (display_->SetScreenEnabled(true))
             GetBacklight()->RestoreBrightness();
@@ -662,6 +706,18 @@ public:
     int GetBatteryVoltage()
     {
         return last_battery_voltage_;
+    }
+
+    // 空闲熄屏超时（分钟），0 表示永不熄屏；由 MQTT 远程设置。
+    int GetScreenTimeoutMinutes() override {
+        return power_save_timer_ != nullptr ? power_save_timer_->GetSleepTimeoutMinutes() : -1;
+    }
+
+    bool SetScreenTimeoutMinutes(int minutes) override {
+        if (power_save_timer_ == nullptr) {
+            return false;
+        }
+        return power_save_timer_->SetSleepTimeoutMinutes(minutes);
     }
 
     // 获取最后一次计算的电池电量百分比
