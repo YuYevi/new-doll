@@ -25,6 +25,9 @@ AfeAudioEngine::AfeAudioEngine() { event_group_ = xEventGroupCreate(); }
 
 AfeAudioEngine::~AfeAudioEngine() {
     custom_wake_word_.reset();
+    if (channel_vad_data_ != nullptr) {
+        channel_vad_->destroy(channel_vad_data_);
+    }
     if (afe_data_ != nullptr) {
         afe_iface_->destroy(afe_data_);
     }
@@ -143,6 +146,19 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;
     afe_config->wakenet_model_name = nullptr;
     afe_config->wakenet_model_name_2 = nullptr;
+    const bool use_channel_vad =
+        wake_detector_ == WakeDetector::kMultiNet && codec_->input_channels() - ref_num > 1;
+    if (use_channel_vad) {
+        if (vad_model_name == nullptr) {
+            ESP_LOGE(TAG, "双麦自定义唤醒缺少官方 VADNet 模型，请更新语音资源");
+            afe_config_free(afe_config);
+            return false;
+        }
+        // SDK 在未启用 WakeNet 时会覆盖 VAD 选定通道，因此取出多路音频后再运行官方 VADNet。
+        afe_config->se_init = true;
+        afe_config->vad_init = false;
+        afe_config->vad_enable_channel_trigger = false;
+    }
     if (wake_detector_ == WakeDetector::kWakeNet && models_ != nullptr) {
         std::vector<char*> wakenet_models;
         for (int i = 0; i < models_->num; ++i) {
@@ -192,6 +208,12 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     if (afe_iface_ != nullptr) {
         afe_data_ = afe_iface_->create_from_config(afe_config);
     }
+    const int vad_min_speech_ms = afe_config->vad_min_speech_ms;
+    const int vad_min_noise_ms = afe_config->vad_min_noise_ms;
+    // 双麦 BSS 的 raw_data 另保留一路音频；fetch 通道接口只表示 data 的单路输出。
+    const int channel_vad_channels =
+        afe_config->pcm_config.mic_num +
+        (afe_config->se_init && afe_config->pcm_config.mic_num > 1 ? 1 : 0);
     afe_config_free(afe_config);
 
     if (afe_iface_ == nullptr || afe_data_ == nullptr) {
@@ -209,6 +231,31 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     }
     afe_iface_->print_pipeline(afe_data_);
 
+    if (use_channel_vad) {
+        channel_vad_ = esp_vadn_handle_from_name(vad_model_name);
+        if (channel_vad_ != nullptr) {
+            channel_vad_data_ =
+                channel_vad_->create(vad_model_name, VAD_MODE_0, channel_vad_channels,
+                                     vad_min_speech_ms, vad_min_noise_ms);
+        }
+        if (channel_vad_data_ == nullptr || channel_vad_->get_samp_chunksize(channel_vad_data_) !=
+                                                afe_iface_->get_fetch_chunksize(afe_data_)) {
+            ESP_LOGE(TAG, "官方多通道 VADNet 初始化失败或音频帧长度不匹配");
+            if (channel_vad_data_ != nullptr) {
+                channel_vad_->destroy(channel_vad_data_);
+                channel_vad_data_ = nullptr;
+            }
+            afe_iface_->destroy(afe_data_);
+            afe_data_ = nullptr;
+            afe_iface_ = nullptr;
+            return false;
+        }
+        channel_vad_buffer_.resize(channel_vad_->get_samp_chunksize(channel_vad_data_) *
+                                   channel_vad_->get_channel_num(channel_vad_data_));
+        ESP_LOGI(TAG, "AFE 多通道输出接入官方 VADNet：%s，通道数：%d", vad_model_name,
+                 channel_vad_->get_channel_num(channel_vad_data_));
+    }
+
     if (processing_task_stack_ == nullptr) {
         processing_task_stack_ = static_cast<StackType_t*>(
             heap_caps_malloc(kProcessingTaskStackSize, MALLOC_CAP_SPIRAM));
@@ -225,14 +272,17 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         return false;
     }
 
-    processing_task_ = xTaskCreateStatic(
+    // 双麦推理含浮点运算，提前固定在 CPU1，避免首次运行时自动绑到采集所在的 CPU0。
+    const BaseType_t processing_core =
+        use_channel_vad && CONFIG_FREERTOS_NUMBER_OF_CORES > 1 ? 1 : tskNO_AFFINITY;
+    processing_task_ = xTaskCreateStaticPinnedToCore(
         [](void* arg) {
             auto* engine = static_cast<AfeAudioEngine*>(arg);
             engine->ProcessingTask();
             vTaskDelete(nullptr);
         },
         "audio_afe", kProcessingTaskStackSize, this, 3, processing_task_stack_,
-        processing_task_buffer_);
+        processing_task_buffer_, processing_core);
     if (processing_task_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -411,6 +461,9 @@ void AfeAudioEngine::ApplyPendingReset() {
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
     afe_iface_->reset_buffer(afe_data_);
+    if (channel_vad_data_ != nullptr) {
+        channel_vad_->clean(channel_vad_data_);
+    }
 }
 
 void AfeAudioEngine::ProcessingTask() {
@@ -441,6 +494,13 @@ void AfeAudioEngine::ProcessingTask() {
             continue;
         }
 
+        afe_fetch_result_t processed_result = *result;
+        if (channel_vad_data_ != nullptr) {
+            if (!ApplyChannelVad(processed_result)) {
+                continue;
+            }
+            result = &processed_result;
+        }
         EventBits_t bits = xEventGroupGetBits(event_group_);
         if (bits & kWakeWordEnabled) {
             HandleWakeWordResult(result);
@@ -449,6 +509,28 @@ void AfeAudioEngine::ProcessingTask() {
             HandleVoiceResult(result);
         }
     }
+}
+
+bool AfeAudioEngine::ApplyChannelVad(afe_fetch_result_t& result) {
+    const int samples = result.data_size / sizeof(int16_t);
+    const int channels = channel_vad_->get_channel_num(channel_vad_data_);
+    if (result.raw_data == nullptr || result.raw_data_channels != channels ||
+        samples != channel_vad_->get_samp_chunksize(channel_vad_data_)) {
+        ESP_LOGE(TAG, "AFE 与 VADNet 格式不一致：AFE=%d通道/%d样本，VADNet=%d通道/%d样本",
+                 result.raw_data_channels, samples, channels,
+                 channel_vad_->get_samp_chunksize(channel_vad_data_));
+        return false;
+    }
+
+    // SDK 的 VADNet 使用按通道连续排列的音频，AFE 的公开多路输出为交错排列。
+    afe_parse_data(result.raw_data, samples, channels, channel_vad_buffer_.data());
+    result.vad_state = channel_vad_->detect(channel_vad_data_, channel_vad_buffer_.data());
+    const int channel = channel_vad_->get_triggered_channel(channel_vad_data_);
+    if (channel >= 0 && channel < channels) {
+        result.trigger_channel_id = channel;
+        result.data = channel_vad_buffer_.data() + channel * samples;
+    }
+    return true;
 }
 
 void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {

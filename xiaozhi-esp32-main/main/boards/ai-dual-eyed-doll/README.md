@@ -4,7 +4,7 @@
 
 ## 硬件接口
 
-- 音频：ES8311 音频播放与 ES7210 音频采集，输入、输出均为 24 kHz。MIC1、MIC2 为两路人声输入，增益均为 28 dB；MIC3 为硬件播放回声参考，增益 0 dB。采集三个 TDM 槽位，将 `MIC1、MIC3、MIC2` 原地整理为 `MIC1、MIC2、回声参考`，经三通道重采样后以 MMR 输入现有 AFE，供唤醒、VAD 和设备端对话 AEC 使用，处理后仍以单声道语音上传。默认启用设备端对话 AEC，I2C、I2S 引脚见 `config.h`。
+- 音频：ES8311 音频播放与 ES7210 音频采集，输入、输出均为 24 kHz。MIC1、MIC2 为两路人声输入，增益均为 28 dB；MIC3 为硬件播放回声参考，增益 0 dB。采集三个 TDM 槽位，将 `MIC1、MIC3、MIC2` 原地整理为 `MIC1、MIC2、回声参考`，经三通道重采样后以 MMR 输入现有 AFE，供唤醒、VAD 和设备端对话 AEC 使用。内置 WakeNet 在 AFE 内检测唤醒；自定义 MultiNet 的资源包同时携带官方 `vadnet1_medium` 模型。当前 SDK 在未启用 WakeNet 时会覆盖内部 VAD 选定的输出通道，因此双麦自定义唤醒从 AFE 取出 AEC/BSS 处理后的多路音频，再调用官方 VADNet 的 `get_triggered_channel()`，唤醒和对话共用所得单声道音频及语音活动状态。VADNet 只在取出音频后运行一次，沿用原有 VAD 时间和模式，不自行定义能量或切麦阈值。默认启用设备端对话 AEC，I2C、I2S 引脚见 `config.h`。
 - 显示：两个 BOE 0.9 英寸 ST7735S LCD，分辨率均为 128×128，左右屏使用独立片选播放双眼动画。SCLK=GPIO9、MOSI=GPIO14、DC=GPIO11、CS1=GPIO12（FPC2，右眼）、CS2=GPIO13（FPC1，左眼）、RST=GPIO10，GPIO1 控制共用背光；SPI 时钟 40 MHz，双轴镜像，偏移 `(2, 2)`，启用颜色反转。
 - 电源键：KEY_ON（GPIO8，高电平有效），单击切换对话，双击进入／退出蓝牙配网或绑定，三击切换网络，长按 3 秒开关机。
 - KEY1 已移除，TCA9554 P0 保持输入，未启用按键功能。

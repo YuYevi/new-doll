@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <esp_afe_sr_models.h>
+#include <esp_vadn_iface.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
@@ -83,6 +84,9 @@ private:
     WakeDetector wake_detector_ = WakeDetector::kNone;
 
     std::unique_ptr<CustomWakeWord> custom_wake_word_;
+    const esp_vadn_iface_t* channel_vad_ = nullptr;
+    model_iface_data_t* channel_vad_data_ = nullptr;
+    std::vector<int16_t> channel_vad_buffer_;
     std::vector<std::string> wake_words_;
     std::string last_detected_wake_word_;
     std::vector<int16_t> input_buffer_;
@@ -106,6 +110,7 @@ private:
     void UpdateAecState();
     void ApplyAfeControls();
     void ApplyPendingReset();
+    bool ApplyChannelVad(afe_fetch_result_t& result);
     void OutputRawAudio(const std::vector<int16_t>& data);
     void HandleWakeWordResult(const afe_fetch_result_t* result);
     void HandleVoiceResult(const afe_fetch_result_t* result);

@@ -673,6 +673,10 @@ elseif(CONFIG_BOARD_TYPE_AI_DUAL_EYED_DOLL)
     set(BUILTIN_ICON_FONT "")
     set(DEFAULT_EMOJI_COLLECTION "")
     set(DEFAULT_ASSETS_EXTRA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/assets/animations")
+    if(CONFIG_USE_CUSTOM_WAKE_WORD)
+        # 双麦自定义唤醒使用官方 VADNet 选择 AFE 输出通道。
+        set(BOARD_VADNET_MODEL "vadnet1_medium")
+    endif()
     file(GLOB BOARD_EMBED_FILES ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/assets/voice/*.ogg)
 elseif(CONFIG_BOARD_TYPE_LILYGO_T_CIRCLE_S3)
     set(BOARD_DIR "lilygo/t-circle-s3")
@@ -1427,6 +1431,9 @@ function(build_default_assets_bin)
         "--sdkconfig" "${SDKCONFIG}"
         "--output" "${GENERATED_ASSETS_BIN}"
     )
+    if(BOARD_VADNET_MODEL)
+        list(APPEND BUILD_ARGS "--vadnet_model" "${ESP_SR_MODEL_PATH}/vadnet_model/${BOARD_VADNET_MODEL}")
+    endif()
 
     # Add builtin text font if defined
     if(BUILTIN_TEXT_FONT)
@@ -1557,6 +1564,9 @@ function(configure_assets_models assets_source assets_output)
         "--esp_sr_model_path" "${ESP_SR_MODEL_PATH}"
         "--name_length" "${ASSETS_NAME_LENGTH}"
     )
+    if(BOARD_VADNET_MODEL)
+        list(APPEND MODEL_ARGS "--vadnet_model" "${ESP_SR_MODEL_PATH}/vadnet_model/${BOARD_VADNET_MODEL}")
+    endif()
     partition_table_get_partition_info(assets_limit "--partition-name assets" "size")
     if(assets_limit)
         list(APPEND MODEL_ARGS "--max_size" "${assets_limit}")
