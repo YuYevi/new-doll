@@ -4,7 +4,7 @@
 
 ## 硬件接口
 
-- 音频：ES8311 音频播放与 ES7210 音频采集，输入、输出均为 24 kHz。MIC1 为人声输入，增益 28 dB；MIC3 为播放回声参考，增益 0 dB。默认启用设备端对话 AEC，通过 I2C 配置，I2S 引脚见 `config.h`。
+- 音频：ES8311 音频播放与 ES7210 音频采集，输入、输出均为 24 kHz。MIC1、MIC2 为两路人声输入，增益均为 28 dB；MIC3 为硬件播放回声参考，增益 0 dB。采集三个 TDM 槽位，将 `MIC1、MIC3、MIC2` 原地整理为 `MIC1、MIC2、回声参考`，经三通道重采样后以 MMR 输入现有 AFE，供唤醒、VAD 和设备端对话 AEC 使用，处理后仍以单声道语音上传。默认启用设备端对话 AEC，I2C、I2S 引脚见 `config.h`。
 - 显示：两个 BOE 0.9 英寸 ST7735S LCD，分辨率均为 128×128，左右屏使用独立片选播放双眼动画。SCLK=GPIO9、MOSI=GPIO14、DC=GPIO11、CS1=GPIO12（FPC2，右眼）、CS2=GPIO13（FPC1，左眼）、RST=GPIO10，GPIO1 控制共用背光；SPI 时钟 40 MHz，双轴镜像，偏移 `(2, 2)`，启用颜色反转。
 - 电源键：KEY_ON（GPIO8，高电平有效），单击切换对话，双击进入／退出蓝牙配网或绑定，三击切换网络，长按 3 秒开关机。
 - KEY1 已移除，TCA9554 P0 保持输入，未启用按键功能。
@@ -121,6 +121,8 @@ python scripts/build.py ai-dual-eyed-doll --name ai-dual-eyed-doll
 本板型与参考工程一样使用 32 MB Flash、`partitions/v2/32m.csv` 分区表，并开启实验功能及超过 16 MB 地址范围的四线 Flash 缓存访问。这些选项与蓝牙配网、蓝牙内存和主任务栈配置已同步到 `sdkconfig.defaults.esp32s3`：目标为 ESP32-S3 且没有 `sdkconfig` 和 `build` 时，可直接点击“构建项目”生成配置并编译。已有 `sdkconfig` 不会被默认值自动覆盖，可通过上述板级构建入口重新生成。由于分区布局发生变化，需擦除后全量烧录引导程序、分区表、应用和资源。
 
 ## 验证
+
+MMR 主机测试 `scripts/tests/test_box_audio_mmr.py` 执行真实采集函数，验证双咪头及回采的槽位选择、物理增益通道、多个采集块的 MMR 排序、读取失败处理，以及原有 M／MR、无回采 MM 和三通道录音测试。实际双咪头收音、唤醒／VAD、播放时回声消除和打断效果仍需实板验证。
 
 主机测试 `scripts/tests/test_doll_setup.py` 执行实际会话状态类和板级按键函数，覆盖超时、旧回调及乱序响应、短按取消开机、首次持续按压保护、单／双／三击路由和关机只触发一次。原有触摸及电池状态测试继续保留。
 

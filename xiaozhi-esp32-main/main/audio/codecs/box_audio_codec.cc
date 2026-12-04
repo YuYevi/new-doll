@@ -10,10 +10,12 @@ BoxAudioCodec::BoxAudioCodec(void* i2c_master_handle, int input_sample_rate, int
                              gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
                              gpio_num_t din, gpio_num_t pa_pin, uint8_t es8311_addr,
                              uint8_t es7210_addr, bool input_reference, float input_gain,
-                             int reference_gain_channel, float reference_gain, float pa_voltage) {
-    duplex_ = true;                              // 是否双工
-    input_reference_ = input_reference;          // 是否使用参考输入，实现回声消除
-    input_channels_ = input_reference_ ? 2 : 1;  // 输入通道数
+                             int reference_gain_channel, float reference_gain, float pa_voltage,
+                             int microphone_channels) {
+    assert(microphone_channels == 1 || microphone_channels == 2);
+    duplex_ = true;                                            // 是否双工
+    input_reference_ = input_reference;                        // 是否使用参考输入，实现回声消除
+    input_channels_ = microphone_channels + input_reference_;  // 麦克风及回声参考通道数。
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
     input_gain_ = input_gain;
@@ -206,9 +208,16 @@ void BoxAudioCodec::EnableInput(bool enable) {
         if (input_reference_) {
             fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
         }
+        const bool dual_microphone = input_channels_ - input_reference_ == 2;
+        if (dual_microphone) {
+            // TDM 槽位顺序为 MIC1、MIC3、MIC2、MIC4，第二个咪头位于槽位 2。
+            fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2);
+        }
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
-            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
+        const uint16_t microphone_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) |
+                                         (dual_microphone ? ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1) : 0);
+        ESP_ERROR_CHECK(
+            esp_codec_dev_set_in_channel_gain(input_dev_, microphone_mask, input_gain_));
         if (input_reference_ && reference_gain_channel_ >= 0) {
             // ES7210 gain masks use physical MIC numbering, which differs
             // from the TDM slot order (MIC1, MIC3, MIC2, MIC4).
@@ -246,7 +255,18 @@ void BoxAudioCodec::EnableOutput(bool enable) {
 
 int BoxAudioCodec::Read(int16_t* dest, int samples) {
     if (input_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
+        const auto error = esp_codec_dev_read(input_dev_, dest, samples * sizeof(int16_t));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(error);
+        if (error != ESP_OK)
+            return 0;
+        if (input_reference_ && input_channels_ == 3) {
+            // 将 MIC1、回采、MIC2 原地整理为 AFE 所需的 MMR，不额外分配采集缓冲。
+            for (int i = 0; i + 2 < samples; i += 3) {
+                const int16_t reference = dest[i + 1];
+                dest[i + 1] = dest[i + 2];
+                dest[i + 2] = reference;
+            }
+        }
     }
     return samples;
 }

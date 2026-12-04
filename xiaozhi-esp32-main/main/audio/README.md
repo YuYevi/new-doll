@@ -43,13 +43,21 @@ concatenation buffer.
 
 ### Board input layouts
 
-Built-in boards default to one microphone: `M` without a playback reference, or
+Most built-in boards use one microphone: `M` without a playback reference, or
 `MR` when the codec supplies a playback reference. `R` must contain playback
 reference samples, not a second microphone. The channel declaration must match
 the interleaved PCM returned by the codec.
 
-Multiple-microphone input remains available for developer experiments; the AFE
-still derives its format from the codec's microphone and reference counts.
+AI Dual-Eyed Doll uses two microphones on ES7210 MIC1/MIC2 and the hardware
+playback reference on MIC3. `BoxAudioCodec` selects TDM slots 0/1/2 and reorders
+each captured frame from MIC1/MIC3/MIC2 to `MMR` in place. Both microphones use
+28 dB gain and the reference uses 0 dB. The three channels are resampled together
+before the existing AFE handles wake-word detection, VAD and device-side AEC;
+uplink audio remains mono. The codec's final `microphone_channels` parameter
+defaults to `1`, preserving the `M`/`MR` layouts on other boards.
+
+Other multiple-microphone input remains available for developer experiments;
+the AFE derives its format from the codec's microphone and reference counts.
 For Box Lite, the final `BoxAudioCodecLite` constructor parameter is
 `microphone_channels`, defaulting to `1`. Pass `2` explicitly to test `MMR`
 with reference enabled, or `MM` without it. `EnableInput()` and `Read()` use this

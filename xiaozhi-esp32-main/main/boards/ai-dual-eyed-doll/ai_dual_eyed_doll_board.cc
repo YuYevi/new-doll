@@ -641,9 +641,10 @@ public:
             AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
             AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,
             AUDIO_INPUT_REFERENCE,
-            28.0f,  // 物理 MIC1 的人声增益。
+            28.0f,  // 物理 MIC1、MIC2 的人声增益。
             2,      // 物理 MIC3 作为播放回声参考输入。
-            0.0f);  // 回声参考增益。
+            0.0f,   // 回声参考增益。
+            5.0f, AUDIO_INPUT_MIC_CHANNELS);
         return &audio_codec;
     }
 
