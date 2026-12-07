@@ -8,6 +8,7 @@
 #include "codecs/es8311_audio_codec.h"
 #include "common/board_power.h"
 #include "common/board_sounds.h"
+#include "common/power_manager.h"
 #include "common/dual_eye_display.h"
 #include "common/lsm6ds3tr_c.h"
 #include "config.h"
@@ -32,12 +33,12 @@
 #include <esp_timer.h>
 
 #define TAG "AiDualEyedDoll"
-#define BATTERY_READ_INTERVAL_MS (10 * 1000)  // 10 秒
 
 #define AUDIO_INPUT_REFERENCE true
 
 // RTC 内存仅用于区分自动休眠与手动关机；冷启动和软件复位不会跳过开机检查。
 static RTC_DATA_ATTR bool s_standby_sleep = false;
+static RTC_DATA_ATTR bool s_low_battery_shutdown = false;
 static RTC_DATA_ATTR uint64_t s_sleep_started_us = 0;
 static RTC_DATA_ATTR uint64_t s_standby_wake_mask = 0;
 
@@ -92,11 +93,10 @@ private:
     bool power_press_accepted_ = false;
     DualEyeDisplay* display_ = nullptr;
     i2c_master_bus_handle_t codec_i2c_bus_;
-    adc_oneshot_unit_handle_t adc1_handle_;
-    adc_cali_handle_t adc1_cali_handle_;
-    bool adc_calibrated_;
-    std::atomic<int> last_battery_voltage_{0};
-    std::atomic<int> last_battery_percentage_{-1};
+    std::unique_ptr<BatteryMonitor> battery_;
+    bool charge_standby_ = false;
+    BatteryState last_battery_state_ = BatteryState::kUnknown;
+    bool low_battery_notified_ = false;
     std::unique_ptr<Lsm6ds3trC> imu_;
     std::unique_ptr<PowerSaveTimer> power_save_timer_;
     esp_timer_handle_t battery_timer_ = nullptr;
@@ -117,7 +117,7 @@ private:
             self->wake_report_pending_ = false;
             self->LogWakeupReport();
         }
-        self->UpdateBatteryStatus();
+        self->PollBattery();
     }
 
     void LogWakeupReport() {
@@ -138,13 +138,72 @@ private:
         }
     }
 
-    // 更新电池状态
-    void UpdateBatteryStatus() {
-        const int voltage = ReadBatteryVoltage();
-        if (voltage <= 0)
+    // 每秒轮询电池与 USB；电量的平滑、分级和关机确认都由 battery_model 按时间处理。
+    void PollBattery() {
+        if (!battery_ || shutting_down_) {
             return;
-        last_battery_voltage_ = voltage;
-        last_battery_percentage_ = CalculateBatteryPercentage(voltage);
+        }
+        battery_->Update();
+        BatteryInfo info;
+        if (!GetBatteryInfo(info)) {
+            return;
+        }
+        HandleBatteryState(info);
+    }
+
+    void HandleBatteryState(const BatteryInfo& info) {
+        // 拔出 USB 后退出充电待机，重新按空闲超时计时。
+        if (charge_standby_ && !info.charging && !info.full && !battery_->IsUsbPresent()) {
+            Application::GetInstance().Schedule([this]() {
+                if (!charge_standby_) {
+                    return;
+                }
+                ExitChargeStandby();
+                if (power_save_timer_) {
+                    power_save_timer_->WakeUp();
+                }
+            });
+        }
+
+        if (info.state == last_battery_state_) {
+            return;
+        }
+        const BatteryState previous = last_battery_state_;
+        last_battery_state_ = info.state;
+        ESP_LOGI(TAG, "电量 %d%%（%d mV，%s），状态 %s -> %s", info.level, info.voltage_mv,
+                 info.estimated ? "近似" : "校准", BatteryStateName(previous),
+                 BatteryStateName(info.state));
+
+        if (info.state == BatteryState::kLow || info.state == BatteryState::kCritical) {
+            if (!low_battery_notified_) {
+                low_battery_notified_ = true;
+                if (display_) {
+                    display_->NotifyLowBattery();
+                }
+            }
+        } else {
+            low_battery_notified_ = false;
+        }
+
+        if (info.state == BatteryState::kCritical) {
+            EnterLowBatteryShutdown(info);
+        }
+    }
+
+    void EnterLowBatteryShutdown(const BatteryInfo& info) {
+        if (shutting_down_) {
+            return;
+        }
+        ESP_LOGW(TAG, "电量 %d%%（%d mV）已到关机阈值，关闭设备等待充电", info.level,
+                 info.voltage_mv);
+        // RTC 标志用于下次开机时判断是否仍处于低电量，避免反复开机耗光电池。
+        s_low_battery_shutdown = true;
+        Application::GetInstance().Schedule([this]() {
+            if (shutting_down_) {
+                return;
+            }
+            Shutdown(false);
+        });
     }
 
     void InitializeCodecI2c()
@@ -549,71 +608,10 @@ private:
 
     void InitializeBatteryAdc()
     {
-        // 初始化 ADC1 单次采样模式
-        adc_oneshot_unit_init_cfg_t init_config = {
-            .unit_id = ADC_UNIT_1,
-        };
-        ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc1_handle_));
-
-        // 配置 ADC 通道
-        adc_oneshot_chan_cfg_t config = {
-            .atten = BATTERY_ADC_ATTEN,
-            .bitwidth = ADC_BITWIDTH_DEFAULT,
-        };
-        ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle_, BATTERY_ADC_CHANNEL, &config));
-
-        // 初始化校准
-        adc_cali_handle_t handle = NULL;
-        esp_err_t ret = ESP_FAIL;
-        adc_calibrated_ = false;
-
-#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
-        if (!adc_calibrated_)
-        {
-            ESP_LOGI(TAG, "使用曲线拟合校准方案");
-            adc_cali_curve_fitting_config_t cali_config = {
-                .unit_id = ADC_UNIT_1,
-                .chan = BATTERY_ADC_CHANNEL,
-                .atten = BATTERY_ADC_ATTEN,
-                .bitwidth = ADC_BITWIDTH_DEFAULT,
-            };
-            ret = adc_cali_create_scheme_curve_fitting(&cali_config, &handle);
-            if (ret == ESP_OK)
-            {
-                adc_calibrated_ = true;
-            }
-        }
-#endif
-
-#if ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
-        if (!adc_calibrated_)
-        {
-            ESP_LOGI(TAG, "使用线性拟合校准方案");
-            adc_cali_line_fitting_config_t cali_config = {
-                .unit_id = ADC_UNIT_1,
-                .atten = BATTERY_ADC_ATTEN,
-                .bitwidth = ADC_BITWIDTH_DEFAULT,
-            };
-            ret = adc_cali_create_scheme_line_fitting(&cali_config, &handle);
-            if (ret == ESP_OK)
-            {
-                adc_calibrated_ = true;
-            }
-        }
-#endif
-
-        adc1_cali_handle_ = handle;
-        if (ret == ESP_OK)
-        {
-            ESP_LOGI(TAG, "ADC校准成功");
-        }
-        else if (ret == ESP_ERR_NOT_SUPPORTED || !adc_calibrated_)
-        {
-            ESP_LOGW(TAG, "eFuse未烧录，跳过软件校准");
-        }
-        else
-        {
-            ESP_LOGE(TAG, "无效参数或内存不足");
+        battery_ = std::make_unique<BatteryMonitor>(io_expander_);
+        if (!battery_->Init()) {
+            ESP_LOGE(TAG, "电池监测初始化失败，电量显示和上报将不可用");
+            battery_.reset();
         }
     }
 
@@ -653,6 +651,13 @@ private:
                     power_save_timer_->WakeUp();
                     return;
                 }
+                // 插着 USB 时只熄屏，不深睡：充电期间保持在线，避免 App 显示离线。
+                if (battery_ && battery_->IsUsbPresent()) {
+                    ESP_LOGI(TAG, "USB 供电，熄屏进入充电待机");
+                    EnterChargeStandby();
+                    power_save_timer_->WakeUp();
+                    return;
+                }
                 if (!shutting_down_.exchange(true)) {
                     ESP_LOGI(TAG, "空闲超时，关闭屏幕并准备深度休眠");
                     Shutdown(true);
@@ -673,59 +678,62 @@ private:
         last_user_activity_us_ = esp_timer_get_time();
         ++sleep_request_generation_;
         Application::GetInstance().Schedule([this]() {
+            if (charge_standby_) {
+                ExitChargeStandby();
+            }
             if (!shutting_down_ && power_save_timer_)
                 power_save_timer_->WakeUp();
         });
     }
 
-    // 读取电池电压(mV)
-    int ReadBatteryVoltage()
-    {
-        int adc_raw = 0;
-        long long sum = 0;
-        int voltage = 0;
-        for (int i = 0; i < 10; i++)
-        {
-            if (adc_oneshot_read(adc1_handle_, BATTERY_ADC_CHANNEL, &adc_raw) != ESP_OK) return 0;
-            sum += adc_raw;
+    // 充电待机：屏幕和背光关闭，但 CPU、网络和 MQTT 保持运行。
+    void EnterChargeStandby() {
+        if (charge_standby_ || shutting_down_)
+            return;
+        charge_standby_ = true;
+        if (display_) {
+            display_->SetScreenEnabled(false);
         }
-        adc_raw = sum / 10;
-
-        // ESP_LOGI(TAG, "电池ADC原始数据: %d", adc_raw);
-
-        if (adc_calibrated_)
-        {
-            if (adc_cali_raw_to_voltage(adc1_cali_handle_, adc_raw, &voltage) != ESP_OK) return 0;
-        }
-
-        // R11=200kΩ、R9=100kΩ，采样电压为电池电压的 1/3。
-        return voltage * BATTERY_VOLTAGE_DIVIDER;
+        GetBacklight()->SetBrightness(0);
+        ESP_LOGI(TAG, "进入充电待机，保持联网");
     }
 
-    // 计算电池电量百分比
-    int CalculateBatteryPercentage(int voltage)
-    {
-        if (!adc_calibrated_ || voltage <= 0)
-        {
-            return -1; // 返回-1表示无法读取
+    void ExitChargeStandby() {
+        if (!charge_standby_)
+            return;
+        charge_standby_ = false;
+        if (display_ && display_->SetScreenEnabled(true)) {
+            GetBacklight()->RestoreBrightness();
         }
+        ESP_LOGI(TAG, "退出充电待机");
+    }
 
-        // 假设电池电压范围为3.0V-4.2V
-        const int min_voltage = 3000; // 3.0V
-        const int max_voltage = 4200; // 4.2V
-
-        if (voltage < min_voltage)
-        {
-            return 0;
+    // 低电量关机后再次开机时，若仍未充电且电量依旧低于阈值，保持关机。
+    void CheckLowBatteryLock() {
+        if (!s_low_battery_shutdown) {
+            return;
         }
-        else if (voltage > max_voltage)
-        {
-            return 100;
+        BatteryInfo info;
+        const bool known = GetBatteryInfo(info);
+        const bool usb = battery_ && battery_->IsUsbPresent();
+        if (usb || (known && (info.charging || info.full))) {
+            ESP_LOGI(TAG, "已接入 USB，解除低电量关机锁定");
+            s_low_battery_shutdown = false;
+            return;
         }
-        else
-        {
-            return (voltage - min_voltage) * 100 / (max_voltage - min_voltage);
+        if (!known || info.level < 0 || info.level >= doll_battery::kCriticalPercent) {
+            s_low_battery_shutdown = false;
+            return;
         }
+        ESP_LOGW(TAG, "电量仍为 %d%%，低于关机阈值，保持关机", info.level);
+        auto* led = static_cast<GpioLed*>(GetLed());
+        for (int i = 0; i < 5; ++i) {
+            led->TurnOn();
+            vTaskDelay(pdMS_TO_TICKS(120));
+            led->TurnOff();
+            vTaskDelay(pdMS_TO_TICKS(120));
+        }
+        ConfigureWakeAndPowerOff();
     }
 
 public:
@@ -780,8 +788,9 @@ public:
         InitializeButtons();
         InitializeBatteryAdc();
 
-        // 初始读取一次电量
-        UpdateBatteryStatus();
+        // 开机立即采真实电压，不使用关机前的缓存值。
+        PollBattery();
+        CheckLowBatteryLock();
 
         InitializeTimer();
         imu_ = std::make_unique<Lsm6ds3trC>(i2c_bus_, OnShake, this);
@@ -800,17 +809,7 @@ public:
         esp_timer_stop(battery_timer_);
         esp_timer_delete(battery_timer_);
         imu_.reset();
-
-        // 释放ADC资源
-        ESP_ERROR_CHECK(adc_oneshot_del_unit(adc1_handle_));
-
-        if (adc_calibrated_) {
-#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
-            ESP_ERROR_CHECK(adc_cali_delete_scheme_curve_fitting(adc1_cali_handle_));
-#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
-            ESP_ERROR_CHECK(adc_cali_delete_scheme_line_fitting(adc1_cali_handle_));
-#endif
-        }
+        battery_.reset();
     }
 
     bool AllowAutomaticSetup() const override { return false; }
@@ -873,7 +872,7 @@ public:
     // 获取最后一次读取的电池电压(mV)
     int GetBatteryVoltage()
     {
-        return last_battery_voltage_;
+        return battery_ ? battery_->GetSnapshot().voltage_mv : 0;
     }
 
     // 空闲熄屏超时（分钟），0 表示永不熄屏；由 MQTT 远程设置。
@@ -888,26 +887,53 @@ public:
         return power_save_timer_->SetSleepTimeoutMinutes(minutes);
     }
 
-    // 获取最后一次计算的电池电量百分比
-    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
-        const bool usb_powered = gpio_get_level(USB_DETECT_GPIO) != 0;
-        level = last_battery_percentage_.load();
-        // 未插 USB 时状态输出没有上拉电源，不能用其低电平判断充电或充满。
-        // P3 为充电状态，P2 为充满状态，均为低电平有效。
-        charging = false;
-        discharging = !usb_powered;
-        if (usb_powered) {
-            uint32_t inputs = 0;
-            if (esp_io_expander_get_level(io_expander_,
-                                          IO_EXPANDER_CHARGING | IO_EXPANDER_CHARGE_DONE,
-                                          &inputs) != ESP_OK) {
-                return false;
-            }
-            charging = (inputs & IO_EXPANDER_CHARGING) == 0;
-            if (!charging && (inputs & IO_EXPANDER_CHARGE_DONE) == 0)
-                level = 100;
+    virtual bool GetBatteryInfo(BatteryInfo& info) override {
+        if (!battery_) {
+            return false;
         }
-        return level >= 0;
+        const auto snapshot = battery_->GetSnapshot();
+        if (snapshot.level < 0) {
+            return false;
+        }
+        info.level = snapshot.level;
+        info.voltage_mv = snapshot.voltage_mv;
+        info.capacity_mah = snapshot.capacity_mah;
+        info.charging = snapshot.charging;
+        info.discharging = snapshot.discharging;
+        info.full = snapshot.full;
+        info.estimated = snapshot.estimated;
+        switch (snapshot.state) {
+            case doll_battery::State::kDischarging:
+                info.state = BatteryState::kDischarging;
+                break;
+            case doll_battery::State::kCharging:
+                info.state = BatteryState::kCharging;
+                break;
+            case doll_battery::State::kFull:
+                info.state = BatteryState::kFull;
+                break;
+            case doll_battery::State::kLow:
+                info.state = BatteryState::kLow;
+                break;
+            case doll_battery::State::kCritical:
+                info.state = BatteryState::kCritical;
+                break;
+            default:
+                info.state = BatteryState::kUnknown;
+                break;
+        }
+        return true;
+    }
+
+    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+        BatteryInfo info;
+        if (!GetBatteryInfo(info)) {
+            return false;
+        }
+        level = info.level;
+        charging = info.charging;
+        discharging = info.discharging;
+        return true;
     }
 };
 

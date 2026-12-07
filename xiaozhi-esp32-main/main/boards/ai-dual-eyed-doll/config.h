@@ -47,6 +47,20 @@
 // USB 供电检测：47kΩ / 47kΩ 分压接 GPIO41，高电平表示 USB 已供电。
 #define USB_DETECT_GPIO GPIO_NUM_41
 
+// 电池容量：三款量产电芯，只能填 1000、1500 或 2000（mAh）。
+// 容量影响充电阶段的电压补偿和上报的 battery_capacity_mah。
+// 产线可用 NVS `battery/capacity_mah` 覆盖，无需为每款电芯单独编译固件。
+#define BATTERY_CAPACITY_MAH 2000
+#if BATTERY_CAPACITY_MAH != 1000 && BATTERY_CAPACITY_MAH != 1500 && \
+    BATTERY_CAPACITY_MAH != 2000
+#error "BATTERY_CAPACITY_MAH 只能是 1000、1500 或 2000"
+#endif
+
+// 电池状态轮询周期。USB 插拔需要秒级响应，电量本身由模型按时间平滑。
+#define BATTERY_READ_INTERVAL_MS 1000
+// 电量上报节流周期；变化达到 2% 或状态切换会立即上报。
+#define BATTERY_REPORT_INTERVAL_MS (60 * 1000)
+
 // VCC_3.3V2 外设电源：共享 I2C 总线上的 IMU 需在总线访问前上电。
 #define POWER_EN2_GPIO GPIO_NUM_2
 #define POWER_EN2_ACTIVE_LEVEL 0

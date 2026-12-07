@@ -44,6 +44,38 @@ std::string Board::GenerateUuid() {
 
 bool Board::GetBatteryLevel(int& level, bool& charging, bool& discharging) { return false; }
 
+const char* BatteryStateName(BatteryState state) {
+    switch (state) {
+        case BatteryState::kDischarging:
+            return "discharging";
+        case BatteryState::kCharging:
+            return "charging";
+        case BatteryState::kFull:
+            return "full";
+        case BatteryState::kLow:
+            return "low";
+        case BatteryState::kCritical:
+            return "critical";
+        default:
+            return "unknown";
+    }
+}
+
+bool Board::GetBatteryInfo(BatteryInfo& info) {
+    int level = 0;
+    bool charging = false;
+    bool discharging = false;
+    if (!GetBatteryLevel(level, charging, discharging)) {
+        return false;
+    }
+    info.level = level;
+    info.charging = charging;
+    info.discharging = discharging;
+    info.state = charging ? BatteryState::kCharging
+                          : (discharging ? BatteryState::kDischarging : BatteryState::kUnknown);
+    return true;
+}
+
 bool Board::GetTemperature(float& esp32temp) { return false; }
 
 Display* Board::GetDisplay() {

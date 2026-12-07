@@ -27,6 +27,9 @@ namespace {
 constexpr int kTokenRefreshAheadSeconds = 3600;
 constexpr int kRetryDelayUs = 15 * 1000 * 1000;
 constexpr int kStatusAckTimeoutMs = 3000;
+// 电量上报节流：至少间隔 60 秒，且变化达到 2% 或状态切换才发送。
+constexpr int64_t kBatteryReportIntervalUs = 60LL * 1000 * 1000;
+constexpr int kBatteryLevelDelta = 2;
 
 std::string BuildStatus(const std::string& device_id, bool online, const std::string& reason,
                         bool will = false) {
@@ -111,13 +114,28 @@ cJSON* BuildDeviceInfo() {
                     ? cJSON_AddNumberToObject(info, "screen_timeout_minutes", screen_timeout)
                     : cJSON_AddNullToObject(info, "screen_timeout_minutes")) != nullptr &&
                complete;
-    int battery_level = 0;
-    bool charging = false;
-    bool discharging = false;
-    complete = (board.GetBatteryLevel(battery_level, charging, discharging)
-                    ? cJSON_AddNumberToObject(info, "battery_level", battery_level)
-                    : cJSON_AddNullToObject(info, "battery_level")) != nullptr &&
+    BatteryInfo battery_info;
+    const bool has_battery = board.GetBatteryInfo(battery_info);
+    complete = (has_battery ? cJSON_AddNumberToObject(info, "battery_level", battery_info.level)
+                            : cJSON_AddNullToObject(info, "battery_level")) != nullptr &&
                complete;
+    if (has_battery) {
+        complete =
+            cJSON_AddBoolToObject(info, "battery_charging", battery_info.charging) != nullptr &&
+            complete;
+        complete = cJSON_AddStringToObject(info, "battery_state",
+                                           BatteryStateName(battery_info.state)) != nullptr &&
+                   complete;
+        complete = cJSON_AddNumberToObject(info, "battery_voltage_mv",
+                                           battery_info.voltage_mv) != nullptr &&
+                   complete;
+        complete = cJSON_AddNumberToObject(info, "battery_capacity_mah",
+                                           battery_info.capacity_mah) != nullptr &&
+                   complete;
+        complete = cJSON_AddBoolToObject(info, "battery_estimated",
+                                         battery_info.estimated) != nullptr &&
+                   complete;
+    }
     if (!complete) {
         cJSON_Delete(info);
         return nullptr;
@@ -142,6 +160,14 @@ MqttControl::MqttControl() {
         .skip_unhandled_events = true,
     };
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &retry_timer_));
+    esp_timer_create_args_t battery_args = {
+        .callback = &MqttControl::BatteryTimerCallback,
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "mqtt_ctrl_battery",
+        .skip_unhandled_events = true,
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&battery_args, &battery_timer_));
     stopped_event_ = xEventGroupCreate();
     ESP_ERROR_CHECK(stopped_event_ ? ESP_OK : ESP_ERR_NO_MEM);
     xEventGroupSetBits(stopped_event_, BIT0);
@@ -153,6 +179,15 @@ MqttControl::~MqttControl() {
         esp_timer_delete(retry_timer_);
         retry_timer_ = nullptr;
     }
+    if (battery_timer_ != nullptr) {
+        esp_timer_stop(battery_timer_);
+        esp_timer_delete(battery_timer_);
+        battery_timer_ = nullptr;
+    }
+}
+
+void MqttControl::BatteryTimerCallback(void* arg) {
+    static_cast<MqttControl*>(arg)->PublishBatteryIfChanged();
 }
 
 bool MqttControl::Submit(std::function<void()> job, bool replace_pending) {
@@ -524,12 +559,42 @@ bool MqttControl::PublishDeviceInfo() {
     const bool published = PublishJson("telemetry", info);
     cJSON_Delete(info);
     if (published) {
+        BatteryInfo battery;
+        if (Board::GetInstance().GetBatteryInfo(battery)) {
+            last_battery_level_ = battery.level;
+            last_battery_state_ = static_cast<int>(battery.state);
+            last_battery_report_us_ = esp_timer_get_time();
+        }
+        if (battery_timer_ != nullptr && !esp_timer_is_active(battery_timer_)) {
+            esp_timer_start_periodic(battery_timer_, kBatteryReportIntervalUs);
+        }
         ESP_LOGI(TAG, "设备信息已加入发送队列：%s", BuildTopic("telemetry").c_str());
     } else {
         telemetry_pending_ = true;
         ScheduleRetry();
     }
     return published;
+}
+
+void MqttControl::PublishBatteryIfChanged() {
+    if (!IsConnected()) {
+        return;
+    }
+    BatteryInfo info;
+    if (!Board::GetInstance().GetBatteryInfo(info)) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    const int last_level = last_battery_level_.load();
+    const bool state_changed = static_cast<int>(info.state) != last_battery_state_.load();
+    const bool level_changed =
+        last_level < 0 || std::abs(info.level - last_level) >= kBatteryLevelDelta;
+    const bool due = now - last_battery_report_us_.load() >= kBatteryReportIntervalUs;
+    // 状态切换立即上报；单纯电量变化必须同时满足 2% 和 60 秒，避免频繁唤醒 4G。
+    if (!state_changed && !(level_changed && due)) {
+        return;
+    }
+    PublishDeviceInfo();
 }
 
 void MqttControl::HandleCommand(const std::string& payload) {
@@ -693,6 +758,9 @@ void MqttControl::Stop(const std::string& reason) {
     ++request_generation_;
     ++client_generation_;
     esp_timer_stop(retry_timer_);
+    if (battery_timer_ != nullptr) {
+        esp_timer_stop(battery_timer_);
+    }
     {
         std::lock_guard<std::mutex> lock(jobs_mutex_);
         if (!worker_)
@@ -711,6 +779,9 @@ void MqttControl::StopLocked(const std::string& reason) {
     stopped_ = true;
     ++connection_generation_;
     esp_timer_stop(retry_timer_);
+    if (battery_timer_ != nullptr) {
+        esp_timer_stop(battery_timer_);
+    }
     setup_pending_ = false;
     const bool was_connected = connected_.exchange(false) || offline_pending_;
     offline_pending_ = false;

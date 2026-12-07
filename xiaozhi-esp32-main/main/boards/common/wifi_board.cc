@@ -389,12 +389,18 @@ std::string WifiBoard::GetDeviceStatusJson() {
     cJSON_AddItemToObject(root, "screen", screen);
 
     // Battery
-    int level = 0;
-    bool charging = false, discharging = false;
-    if (board.GetBatteryLevel(level, charging, discharging)) {
+    BatteryInfo battery_info;
+    if (board.GetBatteryInfo(battery_info)) {
         auto battery = cJSON_CreateObject();
-        cJSON_AddNumberToObject(battery, "level", level);
-        cJSON_AddBoolToObject(battery, "charging", charging);
+        cJSON_AddNumberToObject(battery, "level", battery_info.level);
+        cJSON_AddBoolToObject(battery, "charging", battery_info.charging);
+        if (battery_info.voltage_mv > 0) {
+            cJSON_AddNumberToObject(battery, "voltage_mv", battery_info.voltage_mv);
+        }
+        if (battery_info.capacity_mah > 0) {
+            cJSON_AddNumberToObject(battery, "capacity_mah", battery_info.capacity_mah);
+        }
+        cJSON_AddStringToObject(battery, "state", BatteryStateName(battery_info.state));
         cJSON_AddItemToObject(root, "battery", battery);
     }
 

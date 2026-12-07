@@ -47,6 +47,29 @@ enum class BleSetupMode : uint8_t {
     WIFI_PROVISION_AND_BIND = 0x01,
 };
 
+// 电量状态。顺序与板级模型一致，板卡可用 switch 转换，避免依赖枚举数值。
+enum class BatteryState : uint8_t {
+    kUnknown = 0,
+    kDischarging,
+    kCharging,
+    kFull,
+    kLow,
+    kCritical,
+};
+
+struct BatteryInfo {
+    int level = -1;          // 0–100，-1 表示未知
+    int voltage_mv = 0;      // 电池电压，0 表示无采样能力
+    int capacity_mah = 0;    // 电芯标称容量，0 表示未配置
+    bool charging = false;
+    bool discharging = false;
+    bool full = false;
+    bool estimated = false;  // ADC 未校准，数值为近似值
+    BatteryState state = BatteryState::kUnknown;
+};
+
+const char* BatteryStateName(BatteryState state);
+
 // Network event callback type (event, data)
 // data contains additional info like SSID for Connecting/Connected events
 using NetworkEventCallback = std::function<void(NetworkEvent event, const std::string& data)>;
@@ -92,6 +115,8 @@ public:
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) { (void)callback; }
     virtual const char* GetNetworkStateIcon() = 0;
     virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging);
+    // 带电压、状态和容量的扩展信息。默认实现回退到 GetBatteryLevel。
+    virtual bool GetBatteryInfo(BatteryInfo& info);
     virtual std::string GetSystemInfoJson();
     static const char* ResetReasonName(esp_reset_reason_t reason);
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;

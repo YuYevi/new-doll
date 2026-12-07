@@ -23,6 +23,17 @@
 
 #define TAG "Application"
 
+namespace {
+// 临界电量只允许充电和关机，不再发起对话、唤醒或 OTA，避免 4G 大电流把电池拉崩。
+bool BatteryAllowsInteraction() {
+    BatteryInfo info;
+    if (!Board::GetInstance().GetBatteryInfo(info)) {
+        return true;
+    }
+    return info.state != BatteryState::kCritical;
+}
+}  // namespace
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
@@ -740,6 +751,12 @@ void Application::CheckAssetsVersion() {
 
 bool Application::CheckNewVersion() {
     const int MAX_RETRY = 10;
+    BatteryInfo battery;
+    if (Board::GetInstance().GetBatteryInfo(battery) &&
+        battery.state == BatteryState::kCritical) {
+        ESP_LOGW(TAG, "电量临界（%d%%），跳过版本检查，避免升级中断", battery.level);
+        return true;
+    }
     bool binding_seen = reactivation_pending_;
     int retry_count = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
@@ -1141,6 +1158,10 @@ void Application::HandleToggleChatEvent() {
         return;
     if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
         return;
+    if (!BatteryAllowsInteraction()) {
+        ESP_LOGW(TAG, "电量临界，忽略对话请求");
+        return;
+    }
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1213,6 +1234,10 @@ void Application::HandleStartListeningEvent() {
         return;
     if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
         return;
+    if (!BatteryAllowsInteraction()) {
+        ESP_LOGW(TAG, "电量临界，忽略聆听请求");
+        return;
+    }
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1268,6 +1293,10 @@ void Application::HandleStopListeningEvent() {
 void Application::HandleWakeWordDetectedEvent() {
     if (shutting_down_ || setup_session_.IsActive() || Board::GetInstance().IsBleBindModeActive())
         return;
+    if (!BatteryAllowsInteraction()) {
+        ESP_LOGW(TAG, "电量临界，忽略唤醒词");
+        return;
+    }
     if (!protocol_) {
         return;
     }

@@ -33,12 +33,14 @@ private:
     ~MqttControl();
 
     static void RetryTimerCallback(void* arg);
+    static void BatteryTimerCallback(void* arg);
     bool RegisterDevice();
     bool ConnectBroker();
     void StartLocked();
     void ScheduleConnectionSetup(uint32_t client_generation, uint32_t connection_generation);
     void HandleCommand(const std::string& payload);
     bool PublishDeviceInfo();
+    void PublishBatteryIfChanged();
     bool PublishJson(const char* suffix, const cJSON* json, bool stop_after = false);
     void ScheduleRetry();
     std::string DeviceId() const;
@@ -60,6 +62,10 @@ private:
     std::mutex mutex_;
     std::unique_ptr<MqttControlTransport> mqtt_;
     esp_timer_handle_t retry_timer_ = nullptr;
+    esp_timer_handle_t battery_timer_ = nullptr;
+    std::atomic<int> last_battery_level_{-1};
+    std::atomic<int> last_battery_state_{0};
+    std::atomic<int64_t> last_battery_report_us_{0};
     std::atomic<bool> connected_{false};
     std::atomic<bool> stopped_{true};
     std::atomic<bool> setup_pending_{false};
